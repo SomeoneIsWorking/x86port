@@ -8,13 +8,13 @@
  * reporting, taking over at a dispatch miss -- needs to stop after each
  * instruction and look. A caller that wants a loop writes three lines.
  *
- * EVERY OUTCOME IS NAMED. There is no "[quote removed]".
+ * EVERY OUTCOME IS NAMED. There is no "returned normally but did nothing".
  * The three ways an instruction can fail to execute -- the bytes are not an
  * instruction, they are an instruction this build has no semantics for, or the
  * guest touched memory it does not have -- are different facts about a run, and
  * an engine that cannot tell them apart cannot be debugged. The middle one in
- * particular must never be silent: "[quote removed]" and "[quote removed]"
-produce the same register file for exactly the
+ * particular must never be silent: "the interpreter ran it" and "the
+ * interpreter skipped it" produce the same register file for exactly the
  * instructions whose effects are subtle.
  */
 #ifndef X86PORT_EXEC_H
@@ -38,8 +38,8 @@ typedef enum X86pStepStatus {
   /*
    * The traps and faults below are OUTCOMES, not gaps. An instruction that
    * reports one has been fully modelled: this is what it does. Keeping them
-   * distinct from Unsupported is the difference between "[quote removed]"
-and "the guest executed HLT, which a ring-3 process may
+   * distinct from Unsupported is the difference between "this engine has not
+   * implemented HLT" and "the guest executed HLT, which a ring-3 process may
    * not do" -- and in a game binary the second usually means execution reached
    * alignment padding, which is worth saying out loud.
    */
@@ -112,16 +112,6 @@ X86pStepStatus x86p_execute_decoded(X86pCpu *cpu, const X86pMem *mem, const X86p
 
 /* Name a status, for logs and refusals. Never null. */
 const char *x86p_step_status_name(X86pStepStatus s);
-
-/*
- * Widen a value from `from_bytes` bytes, sign-extending.
- *
- * Exported because it is a SEMANTIC RULE, not a utility: PUSH imm8 pushes a
- * sign-extended dword, and a translator that folded its own copy of that rule
- * would be a second authority on what the instruction means. There is one
- * implementation and both engines call it.
- */
-uint32_t x86p_sign_extend(uint32_t v, int from_bytes);
 
 #ifdef __cplusplus
 } /* extern "C" */
