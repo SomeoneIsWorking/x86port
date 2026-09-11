@@ -44,7 +44,7 @@ void x86p_flags_set(X86pFlags *f, X86pFlagKind kind, uint32_t a, uint32_t b, uin
   if ((kind == kX86pFlagsShl || kind == kX86pFlagsShr || kind == kX86pFlagsSar) && b == 0) {
     /*
      * A shift by a masked count of zero writes NO FLAGS AT ALL -- not "the same
-     * flags", not "[quote removed]". Measured against
+     * flags", not "CF preserved and the rest derived". Measured against
      * hardware: deriving ZF/SF/PF from the result here disagreed with a real
      * CPU on 512 of 4608 cases, every one of them a zero count.
      *
@@ -114,6 +114,10 @@ int x86p_flag_pf(const X86pFlags *f) {
   v ^= v >> 2;
   v ^= v >> 1;
   return (int)(~v & 1u);
+}
+
+int x86p_flags_carry_in_is_live(X86pFlagKind kind) {
+  return kind == kX86pFlagsInc || kind == kX86pFlagsDec;
 }
 
 int x86p_flag_cf(const X86pFlags *f) {
