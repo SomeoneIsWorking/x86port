@@ -10,8 +10,8 @@
  * WHY A THIRD BACKEND AT ALL. A browser host cannot execute the other two.
  * There is no operation in WebAssembly that transfers control to a buffer of
  * bytes, which is what both existing backends produce -- the compiler says so
- * outright, refusing jit-common's code region with "[quote removed]"
-. Translated code on this host is not a byte buffer that
+ * outright, refusing jit-common's code region with "llvm.clear_cache is not
+ * supported on wasm". Translated code on this host is not a byte buffer that
  * is jumped to; it is a MODULE that is handed to the engine, compiled by it,
  * and called through a function reference. That difference is the whole reason
  * this encoder looks unlike the other two.
@@ -330,6 +330,9 @@ void x86p_wasm_i64_xor(X86pWasmEmit *e);
 void x86p_wasm_i64_const_shift(X86pWasmEmit *e, int64_t amount);
 /* And the one a signed zero is recognised by: a significand with no bits. */
 void x86p_wasm_i64_eqz(X86pWasmEmit *e);
+/* And the two an ext80 COMPARISON orders significands by. */
+void x86p_wasm_i64_lt_u(X86pWasmEmit *e);
+void x86p_wasm_i64_gt_u(X86pWasmEmit *e);
 
 /* ---- binary64 ---------------------------------------------------------- */
 
