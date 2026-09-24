@@ -53,7 +53,7 @@ static void write_imports(X86pWasmEmit *e) {
    * One page minimum and no maximum. The minimum is a floor the instantiating
    * memory must meet, not a request: the block's own addresses are checked
    * against the mapping the block was translated for, which is a far narrower
-   * claim than "[quote removed]".
+   * claim than "the memory is at least this big".
    */
 #if defined(__EMSCRIPTEN_PTHREADS__)
   /* The imported maximum is an upper bound, so this accepts the product's
@@ -75,12 +75,16 @@ static void write_functions(X86pWasmModule *m) {
   x86p_wasm_size_end(&m->e, section);
 }
 
+uint32_t x86p_wasm_body_function(unsigned index) {
+  return (uint32_t)kX86pWasmImportCount + index;
+}
+
 static void write_exports(X86pWasmModule *m) {
   X86pWasmSize section = x86p_wasm_section_begin(&m->e, kWasmSectionExport);
   unsigned i;
   x86p_wasm_u32(&m->e, m->promised);
   for (i = 0; i < m->promised; i++) {
-    x86p_wasm_export_func(&m->e, kBodyNames[i], (uint32_t)kX86pWasmImportCount + i);
+    x86p_wasm_export_func(&m->e, kBodyNames[i], x86p_wasm_body_function(i));
   }
   x86p_wasm_size_end(&m->e, section);
 }
