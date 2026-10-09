@@ -82,7 +82,7 @@ struct X86pJitStorage {
    * How many BLOCK records are in use.
    *
    * Not the same quantity as live modules, and reading one for the other is
-   * what made a browser run abort with "[quote removed]"
+   * what made a browser run abort with "all 65536 block record(s) are live"
    * while the room check was reporting room: compaction puts up to
    * X86P_WASM_COMPACT_BATCH blocks in one module, so the module count runs
    * about a thirty-second of the record count and never reaches the record
@@ -389,7 +389,7 @@ unsigned x86p_jit_storage_evict(X86pJitStorage *storage, X86pJitStorageDropFn dr
   /*
    * Every block in that module goes, in one call. Half-emptying it would free
    * nothing -- the module is released with its last block -- and the caller
-   * would read the unmoved used figure as "[quote removed]".
+   * would read the unmoved used figure as "evicting does not work here".
    */
   for (i = 0; i < storage->capacity_blocks && storage->modules[token].blocks > 0u; ++i) {
     X86pWasmStoredBlock *block = &storage->blocks[i];
@@ -502,6 +502,12 @@ unsigned x86p_jit_storage_compaction_pending(const X86pJitStorage *storage) {
 
 unsigned x86p_jit_storage_ceilings_learned(const X86pJitStorage *storage) {
   return storage ? x86p_wasm_arena_ceilings_learned(&storage->arena) : 0u;
+}
+
+size_t x86p_jit_storage_chunks(const X86pJitStorage *storage) {
+  /* Each block is its own module, not bytes in a chunk. */
+  (void)storage;
+  return 0u;
 }
 
 unsigned x86p_jit_storage_ceilings_retired(const X86pJitStorage *storage) {
