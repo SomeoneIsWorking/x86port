@@ -42,6 +42,15 @@ uint32_t x86p_bit_apply(X86pBitOp op, uint32_t value, unsigned bit, uint32_t *ef
   }
 }
 
+uint32_t x86p_bit_scan(int reverse, uint32_t source, int w, uint32_t destination, uint32_t *eflags) {
+  const uint32_t value = source & width_mask(w);
+  set_bit(eflags, X86P_ZF, value == 0u);
+  if (value == 0u) {
+    return destination;
+  }
+  return reverse ? 31u - (uint32_t)__builtin_clz(value) : (uint32_t)__builtin_ctz(value);
+}
+
 int x86p_double_shift(
     int left, uint32_t dst, uint32_t src, unsigned count, int w, uint32_t *result, uint32_t *eflags, int *defined) {
   const unsigned bits = (unsigned)(w * 8);
@@ -100,8 +109,8 @@ int x86p_double_shift(
   /*
    * OF is defined only for a count of one. The deterministic policy for larger
    * counts follows the original reference host's last-single-bit-step result.
-   * For a count of one that reduces to "[quote removed]"
-, the architectural rule.
+   * For a count of one that reduces to "sign(result) differs from
+   * sign(destination)", the architectural rule.
    *
    * The manual's rule extended naively to every count -- comparing the result
    * against the ORIGINAL destination -- agrees on a great many inputs and is
