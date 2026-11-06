@@ -7,7 +7,7 @@
  * instruction family to the unit that lowers it.
  *
  * WHY A TABLE AND NOT A SWITCH. The two machine-code backends answer "can this
- * be emitted?"[quote removed]"how" in another, and the two have to be
+ * be emitted?" in one function and "how" in another, and the two have to be
  * kept in step by reading them side by side -- a `can_emit` that says yes for
  * a family the switch has no arm for is a defect those backends have to check
  * for at run time and report. Here one table entry holds both answers for a
@@ -203,6 +203,7 @@ void x86p_wasm_setcc_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
 void x86p_wasm_leave_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
 void x86p_wasm_cdq_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
 void x86p_wasm_cwde_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
+void x86p_wasm_bswap_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
 void x86p_wasm_cld_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
 void x86p_wasm_std_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
 void x86p_wasm_nop_lower(X86pWasmLower *l, const X86pInsn *insn, uint32_t pc);
