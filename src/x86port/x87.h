@@ -166,8 +166,8 @@ typedef struct X86pX87OpCensus {
    *
    * `refused_control` above is the same question asked only where the register
    * file is the ext80 encoding; on a host with a real x87 unit the column is
-   * zero and a reader cannot tell "[quote removed]" from "[quote removed]"
-. These two are indexed by the control word's own fields --
+   * zero and a reader cannot tell "the mode is fine" from "the mode was never
+   * looked at". These two are indexed by the control word's own fields --
    * precision control in bits 8-9 and rounding control in bits 10-11 -- so
    * they are counted the same way whatever the storage is.
    *
@@ -364,7 +364,7 @@ uint64_t x86p_x87_reg_to_f64_bits(const X86pX87 *f, X86pX87Reg v);
  * stack looking like.
  *
  * The constants are named individually rather than carried as a value, because
- * FLDPI is not "[quote removed]" -- it loads the 80-bit constant the hardware
+ * FLDPI is not "load 3.14159..." -- it loads the 80-bit constant the hardware
  * holds, and a literal written out in C source is a different number in the
  * last few bits.
  */
@@ -412,6 +412,7 @@ typedef enum X86pX87Insn {
   kX86pX87InsnCmov,
   kX86pX87InsnSaveState,    /* FNSAVE/FSAVE: the whole unit to 108 bytes, then FNINIT */
   kX86pX87InsnRestoreState, /* FRSTOR: and back */
+  kX86pX87InsnExamine,      /* FXAM: classify ST(0) into C3 C2 C0, its sign into C1 */
   kX86pX87InsnCount         /* MUST stay last */
 } X86pX87Insn;
 
@@ -476,6 +477,7 @@ void x86p_x87_compare_register(X86pX87 *f, int index, unsigned pops);
 void x86p_x87_exchange(X86pX87 *f, int index);
 void x86p_x87_sign(X86pX87 *f, int absolute);
 void x86p_x87_test(X86pX87 *f);
+void x86p_x87_examine(X86pX87 *f);
 int x86p_x87_compare_flags(X86pX87 *f, X86pFlags *flags, int index);
 /* FCOMI/FUCOMI(P): the compare into EFLAGS, then `pops` pops unless an operand was empty. */
 void x86p_x87_compare_flags_pop(X86pX87 *f, X86pFlags *flags, int index, unsigned pops);

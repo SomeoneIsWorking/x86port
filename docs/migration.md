@@ -125,7 +125,7 @@ Apple or Android host class.
 
 A browser host cannot execute either existing backend, and the compiler says so
 rather than the code merely being wrong: `jit-common`'s code region fails to
-build for wasm32 with "[quote removed]". There is no
+build for wasm32 with "llvm.clear_cache is not supported on wasm". There is no
 operation in WebAssembly that transfers control to a buffer of bytes. So a wasm
 host is not a third target of the same shape -- translated code there is a
 MODULE handed to the engine, compiled by it, and called through a function
@@ -163,8 +163,8 @@ Ordered work:
    Numeric x87, XMM SIMD, double shifts, BCD/bit operations, multi-access
    stacks, flag transfers and architectural trap/protection exits now lower
    through shared arithmetic owners. Remaining families include far/segment
-   transfers, XLAT, IRETD, BOUND, ARPL, SLDT and LFP, plus 16-bit addressing
-   and stack forms. Raw MMX/3DNow! aliasing and raw x87 state remain refused.
+   transfers, IRETD, BOUND, ARPL, SLDT and LFP, plus 16-bit addressing and
+   stack forms. Raw MMX/3DNow! aliasing and raw x87 state remain refused.
 3. **Module lifetime is a correctness requirement, not tuning.** The product
    storage owner now releases module/table references after cache invalidation,
    resets the module arena after flushing the cache, and preserves other engine
