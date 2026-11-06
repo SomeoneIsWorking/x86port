@@ -46,8 +46,8 @@ extern "C" {
  * Zydis is confined to decode.c and nothing else in the repo includes it. That
  * is the boundary the decoder decision rests on: decode may be borrowed,
  * semantics may not, and a borrowed type spreading through the execution code
- * would quietly turn "[quote removed]" into "[quote removed]"
-. If the decoder is ever replaced, only decode.c
+ * would quietly turn "we use a decode library" into "our semantics are
+ * whatever that library models". If the decoder is ever replaced, only decode.c
  * changes.
  */
 typedef enum X86pOperandKind {
@@ -264,6 +264,7 @@ typedef enum X86pInsnOp {
      and may write the accumulator its width names. */
   kX86pInsnXadd,
   kX86pInsnCmpxchg,
+  kX86pInsnCmpxchg8b, /* operand[0] is the quadword; EDX:EAX and ECX:EBX are implicit */
   kX86pInsnBsf,
   kX86pInsnBsr,
   kX86pInsnOpCount /* MUST stay last */
