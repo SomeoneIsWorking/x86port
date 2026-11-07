@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-JIT_COMMON_REVISION = "8a0e9534d9a1345a53d991fc35fdb5043547a156"
+JIT_COMMON_REVISION = "ef8f67df3ac4b2c90e8f3983024ccae0933e376d"
 
 
 def verify(
