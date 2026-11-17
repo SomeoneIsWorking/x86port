@@ -125,7 +125,7 @@ Apple or Android host class.
 
 A browser host cannot execute either existing backend, and the compiler says so
 rather than the code merely being wrong: `jit-common`'s code region fails to
-build for wasm32 with "llvm.clear_cache is not supported on wasm". There is no
+build for wasm32 with "[quote removed]". There is no
 operation in WebAssembly that transfers control to a buffer of bytes. So a wasm
 host is not a third target of the same shape -- translated code there is a
 MODULE handed to the engine, compiled by it, and called through a function
@@ -194,7 +194,7 @@ a consumer's representative gameplay rather than a boot checkpoint.
 Before calling the framework complete:
 
 - extract `src/x86port/jit_x64.c` below the 1,200-line first-party source limit
-  by real responsibility, and prevent `src/x86port/exec.c` or its replacement
+  by real responsibility, and prevent `src/x86port/insn_exec.c` or its replacement
   from becoming another monolith;
 - add one explicit typed configuration owner; retain the configurable
   `X86pDiagnosticSink` boundary and its source-policy gate, with environment
