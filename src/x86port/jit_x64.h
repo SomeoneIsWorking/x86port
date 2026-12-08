@@ -28,8 +28,8 @@
  * yet. An instruction this build cannot emit ends the block cleanly, with the
  * guest EIP left pointing AT it, and the product dispatcher returns an
  * unsupported status. This backend never dispatches another engine itself.
- * The refusal is COUNTED and the instruction is NAMED, because "[quote removed]"
-and "the JIT emitted a prologue, refused the first instruction,
+ * The refusal is COUNTED and the instruction is NAMED, because "the JIT ran
+ * the block" and "the JIT emitted a prologue, refused the first instruction,
  * and returned" must never look alike.
  */
 #ifndef X86PORT_JIT_X64_H
@@ -451,6 +451,11 @@ uint64_t x86p_jit_chain_transfer_limit(void);
  * x86p_jit_engine_run asks for it again. Zero on backends that assume nothing.
  */
 uint32_t x86p_jit_host_state(void);
+
+/* Make `state` the host execution state and return the one it replaced, for
+   restoring. On x86-64 it loads the host x87 control word; elsewhere it does
+   nothing and returns 0. x86p_jit_engine_set_host_state is its one user. */
+uint32_t x86p_jit_host_state_set(uint32_t state);
 
 /* Whether this build has a backend for the host it was compiled for. Asked
    rather than assumed: on a host with no backend, translate() refuses instead

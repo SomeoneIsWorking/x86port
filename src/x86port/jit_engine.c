@@ -35,6 +35,9 @@ struct X86pJitEngine {
   X86pJitRunStopFn run_stop;
   /* x86p_jit_host_state() that every cached translation was made under. */
   uint32_t host_state;
+  /* The state every run executes in (x86p_jit_engine_set_host_state), when set. */
+  int run_state_set;
+  uint32_t run_state;
   /* Exit slots for chained transfers, or NULL where the backend does not
      chain; `chain_entry` is where a transfer enters a translation. */
   X86pJitChain *links;
@@ -682,8 +685,40 @@ static void link_pending(X86pJitEngine *e, const ChainPending *pending, uint32_t
   e->stats.chain_links++;
 }
 
+int x86p_jit_engine_set_host_state(X86pJitEngine *e, uint32_t state, char *reason, unsigned reason_len) {
+  if (!e) {
+    say(reason, reason_len, "null engine");
+    return 0;
+  }
+  if (e->stats.blocks_translated != 0u) {
+    say(reason, reason_len, "the host state is set before the first translation");
+    return 0;
+  }
+  e->run_state_set = 1;
+  e->run_state = state;
+  /* Nothing is cached yet, so nothing was made under the creation-time state. */
+  e->host_state = state;
+  return 1;
+}
+
+static X86pJitRunStatus
+engine_run(X86pJitEngine *e, X86pCpu *cpu, void *run_user, uint64_t max_steps, char *reason, unsigned reason_len);
+
 X86pJitRunStatus x86p_jit_engine_run(
     X86pJitEngine *e, X86pCpu *cpu, void *run_user, uint64_t max_steps, char *reason, unsigned reason_len) {
+  X86pJitRunStatus status;
+  uint32_t caller_state;
+  if (!e || !e->run_state_set) {
+    return engine_run(e, cpu, run_user, max_steps, reason, reason_len);
+  }
+  caller_state = x86p_jit_host_state_set(e->run_state);
+  status = engine_run(e, cpu, run_user, max_steps, reason, reason_len);
+  (void)x86p_jit_host_state_set(caller_state);
+  return status;
+}
+
+static X86pJitRunStatus
+engine_run(X86pJitEngine *e, X86pCpu *cpu, void *run_user, uint64_t max_steps, char *reason, unsigned reason_len) {
   uint64_t steps = 0u;
   unsigned consecutive_translate_retries = 0u;
   uint32_t previous_entry = 0u;

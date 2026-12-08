@@ -220,6 +220,10 @@ uint32_t x86p_jit_host_state(void) {
   return x87_inline_host_control();
 }
 
+uint32_t x86p_jit_host_state_set(uint32_t state) {
+  return x87_inline_set_host_control(state);
+}
+
 X86pJitExit x86p_jit_enter(const X86pJitBlock *b, X86pCpu *cpu) {
   uint32_t (*fn)(X86pCpu *);
   if (!b || !b->entry || !cpu || b->host_state != x86p_jit_host_state()) {

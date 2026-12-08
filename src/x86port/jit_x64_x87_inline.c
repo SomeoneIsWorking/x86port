@@ -523,6 +523,18 @@ uint32_t x87_inline_host_control(void) {
 #endif
 }
 
+uint32_t x87_inline_set_host_control(uint32_t control) {
+#if X87_INLINE_HOST
+  uint16_t previous = 0u;
+  const uint16_t wanted = (uint16_t)control;
+  __asm__ volatile("fnstcw %0\n\tfldcw %1" : "=m"(previous) : "m"(wanted));
+  return previous;
+#else
+  (void)control;
+  return 0u;
+#endif
+}
+
 static void begin(X87Inline *fast) {
   fast->emitted = 0;
   fast->nslow = 0;
