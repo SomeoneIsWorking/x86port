@@ -131,7 +131,7 @@ typedef enum SimdShape {
   kSimdToRm,     /* r/m32, xmm: MOVD's store direction */
   kSimdFromGpr,  /* xmm, r32/m32 */
   kSimdShiftImm, /* xmm, imm8 with /digit in the register field */
-  kSimdMxcsr     /* STMXCSR m32 */
+  kSimdMxcsr     /* a memory operand with /digit: STMXCSR m32, PREFETCHT0 */
 } SimdShape;
 
 typedef struct SimdForm {
@@ -182,7 +182,9 @@ static const SimdForm kSimdForms[] = {
     {0x66u, 0xD2u, kSimdXmm, 0},      {0x66u, 0xF2u, kSimdXmm, 0},      {0x66u, 0xD3u, kSimdXmm, 0},
     {0x66u, 0xF3u, kSimdXmm, 0},      {0x66u, 0x71u, kSimdShiftImm, 2}, {0x66u, 0x71u, kSimdShiftImm, 4},
     {0x66u, 0x72u, kSimdShiftImm, 2}, {0x66u, 0x72u, kSimdShiftImm, 6}, {0x66u, 0x73u, kSimdShiftImm, 2},
-    {0x00u, 0xAEu, kSimdMxcsr, 3},
+    {0x00u, 0xAEu, kSimdMxcsr, 3},    {0xF3u, 0x58u, kSimdXmm, 0},      {0xF3u, 0x5Cu, kSimdXmm, 0},
+    {0xF3u, 0x59u, kSimdXmm, 0},      {0xF3u, 0x5Eu, kSimdXmm, 0},      {0xF3u, 0x5Du, kSimdXmm, 0},
+    {0xF3u, 0x5Fu, kSimdXmm, 0},      {0xF3u, 0x51u, kSimdXmm, 0},      {0x00u, 0x18u, kSimdMxcsr, 1},
 };
 
 /* One SIMD helper form, with a register or [base+disp8] operand. A store's

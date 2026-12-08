@@ -65,6 +65,31 @@ static int int_form(X86pSimdOp op, IntForm *f) {
   return 0;
 }
 
+/* The scalar single-precision forms as their host opcode (F3 0F op): the host is the x86 the guest
+   was written for, so lane 0's result -- NaN propagation, the second-operand rule of MINSS and
+   MAXSS -- is the guest's, and the upper lanes stay the destination's as they do on hardware. Like
+   the packed forms below, neither these nor x86p_simd_float reads the guest MXCSR (simd_float.c). */
+static uint8_t scalar_op(X86pSimdOp op) {
+  switch (op) {
+  case kX86pSimdAddss:
+    return 0x58u;
+  case kX86pSimdMulss:
+    return 0x59u;
+  case kX86pSimdSubss:
+    return 0x5Cu;
+  case kX86pSimdMinss:
+    return 0x5Du;
+  case kX86pSimdDivss:
+    return 0x5Eu;
+  case kX86pSimdMaxss:
+    return 0x5Fu;
+  case kX86pSimdSqrtss:
+    return 0x51u;
+  default:
+    return 0u;
+  }
+}
+
 static int shuffles(X86pSimdOp op) {
   return op == kX86pSimdPshufd || op == kX86pSimdPshuflw || op == kX86pSimdPshufhw;
 }
@@ -96,6 +121,13 @@ int simd_bits_is_emittable(const X86pInsn *insn) {
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   if (insn->simd == kX86pSimdEmms) {
     return insn->operands == 0;
+  }
+  if (insn->simd == kX86pSimdPrefetch) {
+    /* A hint: it reads nothing, cannot fault and has no result, so it emits no code. */
+    return 1;
+  }
+  if (scalar_op((X86pSimdOp)insn->simd)) {
+    return insn->operands == 2 && xmm(d) && (xmm(s) || (s->kind == kX86pOperandMem && s->size == 4 && !s->addr16));
   }
   if (insn->simd == kX86pSimdShufps) {
     return insn->operands == 3 && xmm(d) && (xmm(s) || vector_mem(s)) && insn->operand[2].kind == kX86pOperandImm;
@@ -160,6 +192,9 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     x86p_emit_call_r64(c->e, kX64Rax);
     return;
   }
+  if (insn->simd == kX86pSimdPrefetch) {
+    return;
+  }
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   const int memory_dst = d->kind == kX86pOperandMem;
   const int memory_src = s->kind == kX86pOperandMem;
@@ -169,9 +204,9 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     emit_mem_prepare_w(c,
                        memory_dst ? d : s,
                        pc,
-                       insn->simd == kX86pSimdMovss                                     ? 4
-                       : insn->simd == kX86pSimdMovlps || insn->simd == kX86pSimdMovhps ? 8
-                                                                                        : 16);
+                       insn->simd == kX86pSimdMovss || scalar_op((X86pSimdOp)insn->simd) ? 4
+                       : insn->simd == kX86pSimdMovlps || insn->simd == kX86pSimdMovhps  ? 8
+                                                                                         : 16);
   }
   /*
    * A guest XMM register is written and read as a whole: sixteen-byte host
@@ -194,6 +229,17 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
       x86p_emit_movups_load(c->e, kX64Xmm1, src_base, src_disp);
       x86p_emit_sse_rr(c->e, f.prefix, f.op, kX64Xmm0, kX64Xmm1, imm, imm ? (uint8_t)insn->operand[2].imm : 0u);
     }
+    x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
+    return;
+  }
+  if (scalar_op((X86pSimdOp)insn->simd)) {
+    x86p_emit_movups_load(c->e, kX64Xmm0, CPU_REG, dst);
+    if (memory_src) {
+      x86p_emit_movss_load(c->e, kX64Xmm1, HOSTPTR_REG, 0); /* the four bytes the guest reads */
+    } else {
+      x86p_emit_movups_load(c->e, kX64Xmm1, CPU_REG, source);
+    }
+    x86p_emit_sse_rr(c->e, 0xF3u, scalar_op((X86pSimdOp)insn->simd), kX64Xmm0, kX64Xmm1, 0, 0u);
     x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
     return;
   }
