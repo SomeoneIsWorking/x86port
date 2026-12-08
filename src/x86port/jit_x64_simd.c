@@ -1,4 +1,5 @@
 #include "diagnostic.h"
+#include "jit_x64_gpr.h"
 #include "jit_x64_internal.h"
 #include "simd.h"
 #include <stddef.h>
@@ -90,6 +91,68 @@ static uint8_t scalar_op(X86pSimdOp op) {
   }
 }
 
+static int narrow_mem(const X86pOperand *o, int bytes) {
+  return o->kind == kX86pOperandMem && o->size == bytes && !o->addr16;
+}
+static int gpr32(const X86pOperand *o) {
+  return o->kind == kX86pOperandReg && o->reg >= 0 && o->reg < 8 && o->size == 4;
+}
+
+/* The XMM forms of MOVQ and MOVD, which only move bits: xmm, xmm/m64 and m64, xmm; xmm, r/m32 and
+   r/m32, xmm. Their MMX forms write the x87 file and stay with the helper. */
+static int move_is_emittable(const X86pInsn *insn) {
+  const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
+  if (insn->operands != 2) {
+    return 0;
+  }
+  if (insn->simd == kX86pSimdMovq) {
+    return (xmm(d) && (xmm(s) || narrow_mem(s, 8))) || (narrow_mem(d, 8) && xmm(s));
+  }
+  if (insn->simd == kX86pSimdMovd) {
+    return (xmm(d) && (gpr32(s) || narrow_mem(s, 4))) || ((gpr32(d) || narrow_mem(d, 4)) && xmm(s));
+  }
+  return 0;
+}
+
+/* MOVQ and MOVD as the host's own: a load into the register zeroes every byte above the moved
+   ones, and a store reads the slot narrowly, which forwards. */
+static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
+  const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
+  const int quad = insn->simd == kX86pSimdMovq;
+  if (d->kind == kX86pOperandMem || s->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, d->kind == kX86pOperandMem ? d : s, pc, quad ? 8 : 4);
+  }
+  if (!xmm(d)) {
+    const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16;
+    if (quad) {
+      x86p_emit_load64(c->e, kX64Rsi, CPU_REG, from);
+      x86p_emit_store64(c->e, HOSTPTR_REG, 0, kX64Rsi);
+    } else if (d->kind == kX86pOperandMem) {
+      x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from);
+      x86p_emit_store32(c->e, HOSTPTR_REG, 0, kX64Rsi);
+    } else {
+      x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from);
+      gpr_store(c, d->reg, kX64Rsi, 4);
+    }
+    return;
+  }
+  if (s->kind == kX86pOperandMem) {
+    if (quad) {
+      x86p_emit_packed_ps(c->e, kX64Xorps, kX64Xmm0, kX64Xmm0);
+      x86p_emit_half_load(c->e, kX64Movlps, kX64Xmm0, HOSTPTR_REG, 0);
+    } else {
+      x86p_emit_movss_load(c->e, kX64Xmm0, HOSTPTR_REG, 0); /* zeroes lanes 1-3 */
+    }
+  } else if (quad) {
+    x86p_emit_movups_load(c->e, kX64Xmm1, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16);
+    x86p_emit_sse_rr(c->e, 0xF3u, 0x7Eu, kX64Xmm0, kX64Xmm1, 0, 0u); /* movq xmm0, xmm1 */
+  } else {
+    gpr_load(c, kX64Rsi, s->reg, 4);
+    x86p_emit_movd_xmm_r32(c->e, kX64Xmm0, kX64Rsi);
+  }
+  x86p_emit_movups_store(c->e, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16, kX64Xmm0);
+}
+
 static int shuffles(X86pSimdOp op) {
   return op == kX86pSimdPshufd || op == kX86pSimdPshuflw || op == kX86pSimdPshufhw;
 }
@@ -115,7 +178,7 @@ static int int_is_emittable(const X86pInsn *insn) {
 }
 
 int simd_bits_is_emittable(const X86pInsn *insn) {
-  if (int_is_emittable(insn)) {
+  if (int_is_emittable(insn) || move_is_emittable(insn)) {
     return 1;
   }
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
@@ -193,6 +256,10 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     return;
   }
   if (insn->simd == kX86pSimdPrefetch) {
+    return;
+  }
+  if (move_is_emittable(insn)) {
+    emit_move(c, insn, pc);
     return;
   }
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];

@@ -344,6 +344,15 @@ void x86p_emit_sse_rr(X86pEmit *e, uint8_t prefix, uint8_t op, uint8_t reg, X86p
   }
 }
 
+/* 66 0F 6E /r. */
+void x86p_emit_movd_xmm_r32(X86pEmit *e, X86pHostXmm dst, X86pHostReg src) {
+  put(e, 0x66u);
+  rex(e, 0, (X86pHostReg)dst, src);
+  put(e, 0x0Fu);
+  put(e, 0x6Eu);
+  modrm_reg(e, (X86pHostReg)dst, src);
+}
+
 void x86p_emit_test_r32_r32(X86pEmit *e, X86pHostReg a, X86pHostReg b) {
   rex(e, 0, b, a);
   put(e, 0x85u);
