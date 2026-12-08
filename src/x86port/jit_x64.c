@@ -343,11 +343,7 @@ static int can_emit(const X86pInsn *insn) {
        the operand really is a memory reference to compute. */
     return insn->operands == 2 && operand_is_reg32(&insn->operand[0]) && insn->operand[1].kind == kX86pOperandMem;
   case kX86pInsnX87:
-    return x87_register_is_emittable(insn) || x87_fn_is_emittable(insn) || x87_control_is_emittable(insn) ||
-           (insn->x87 == kX86pX87InsnWait && insn->operands == 0) || x87_load_is_emittable(insn) ||
-           x87_arith_is_emittable(insn) || x87_store_reg_is_emittable(insn) || x87_store_mem_is_emittable(insn) ||
-           x87_compare_mem_is_emittable(insn) || x87_constant_is_emittable(insn) || x87_status_ax_is_emittable(insn) ||
-           x87_clear_exceptions_is_emittable(insn) || x87_compare_flags_is_emittable(insn);
+    return x64_x87_is_emittable(insn);
   default:
     return 0;
   }
