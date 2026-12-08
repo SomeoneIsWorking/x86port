@@ -1769,6 +1769,76 @@ static void test_jit_matches_interpreter_one_instruction_at_a_time(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/*
+ * The XMM forms of MOVQ and MOVD, every register pair and a memory operand on
+ * each side, as single instructions against the interpreter: the random corpus
+ * reaches each of them only a few times, too rarely to show a load that leaves
+ * the upper bytes standing. The seeded lanes are rarely zero, so a byte the
+ * instruction should have cleared shows.
+ */
+static void test_xmm_moves_match_the_interpreter(void) {
+  static const uint8_t kMoves[][3] = {
+      {0xF3u, 0x0Fu, 0x7Eu}, /* MOVQ xmm, xmm/m64 */
+      {0x66u, 0x0Fu, 0xD6u}, /* MOVQ xmm/m64, xmm */
+      {0x66u, 0x0Fu, 0x6Eu}, /* MOVD xmm, r/m32 */
+      {0x66u, 0x0Fu, 0x7Eu}, /* MOVD r/m32, xmm */
+  };
+  void *code = jit_x64_harness_code_alloc(65536);
+  uint64_t seed = 0x5EEDF00Dull;
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  for (size_t f = 0; f < sizeof kMoves / sizeof kMoves[0]; f++) {
+    for (unsigned modrm = 0; modrm < 72u; modrm++) {
+      const unsigned reg = modrm % 8u;
+      const unsigned rm = modrm / 8u; /* 8: [EBX+disp8] */
+      X86pMem mem = jit_x64_harness_mem(g_guest);
+      X86pCpu ci;
+      X86pCpu cj;
+      X86pJitBlock blk;
+      char reason[192];
+      uint32_t len = 0;
+      memset(g_guest, 0x90, GUEST_SIZE);
+      memcpy(g_guest, kMoves[f], 3);
+      len = 3;
+      if (rm == 8u) {
+        g_guest[len++] = (uint8_t)(0x43u | (reg << 3));
+        g_guest[len++] = (uint8_t)(modrm * 4u);
+      } else {
+        g_guest[len++] = (uint8_t)(0xC0u | (reg << 3) | rm);
+      }
+      /* PFRCP MM0, MM0 stops the block. */
+      g_guest[len] = 0x0Fu;
+      g_guest[len + 1u] = 0x0Fu;
+      g_guest[len + 2u] = 0xC0u;
+      g_guest[len + 3u] = 0x96u;
+      seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+      seed_cpu(&ci, seed);
+      seed_cpu(&cj, seed);
+      g_checks++;
+      if (jit_x64_harness_translate(&mem, GUEST_BASE, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+          blk.insns != 1u) {
+        g_failed++;
+        printf("    FAIL %02X %02X: not translated (%s)\n", kMoves[f][2], g_guest[3], reason);
+        continue;
+      }
+      memcpy(g_before, g_guest, GUEST_SIZE);
+      const X86pStepStatus interp_st = run_interp(&ci, &mem, 1u);
+      memcpy(g_after_interp, g_guest, GUEST_SIZE);
+      memcpy(g_guest, g_before, GUEST_SIZE);
+      const X86pJitExit jit_exit = x86p_jit_enter(&blk, &cj);
+      g_checks++;
+      if (!exit_agrees(jit_exit, interp_st, blk.stopper) || memcmp(g_after_interp, g_guest, GUEST_SIZE) != 0 ||
+          !same_state(&ci, &cj, "xmm move")) {
+        g_failed++;
+        printf("    FAIL %02X %02X: differs from the interpreter\n", kMoves[f][2], g_guest[3]);
+      }
+    }
+  }
+  jit_x64_harness_code_free(code, 65536);
+}
+
 static void test_unsupported_at_entry_produces_no_block(void) {
   void *code = jit_x64_harness_code_alloc(4096);
   X86pMem mem = jit_x64_harness_mem(g_guest);
@@ -2207,6 +2277,7 @@ int main(void) {
 
   RUN(test_jit_matches_interpreter_on_generated_programs);
   RUN(test_jit_matches_interpreter_one_instruction_at_a_time);
+  RUN(test_xmm_moves_match_the_interpreter);
   RUN(test_unsupported_at_entry_produces_no_block);
   RUN(test_block_stops_at_unsupported_with_eip_on_it);
   RUN(test_out_of_space_is_refused_not_truncated);
