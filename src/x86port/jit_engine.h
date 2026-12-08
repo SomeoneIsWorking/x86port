@@ -378,6 +378,19 @@ typedef uint32_t (*X86pJitRunStopFn)(void *run_user);
 int x86p_jit_engine_set_run_stop(X86pJitEngine *e, X86pJitRunStopFn fn, char *reason, unsigned reason_len);
 
 /*
+ * Run every translation with the host in `state` (x86p_jit_host_state's
+ * value): x86p_jit_engine_run sets it on entry and restores the caller's on
+ * return. On x86-64 that is the host x87 control word, and the inline x87
+ * forms apply only to a guest whose word equals it -- so an embedder names the
+ * word its guest threads run under (a Windows thread starts at 0x027F, a
+ * Linux host at 0x037F), and those forms stop falling to their helpers. The
+ * engine's callbacks run in that state too. Without it the engine runs in the
+ * caller's state, as before. Set before the first run; refused, with 0 and a
+ * reason, once anything is translated.
+ */
+int x86p_jit_engine_set_host_state(X86pJitEngine *e, uint32_t state, char *reason, unsigned reason_len);
+
+/*
  * A predicate consulted DURING translation: it must return non-zero for any
  * guest address the consumer's intercept handler would take over, so a block is
  * never translated past one. The intercept predicate above runs only between

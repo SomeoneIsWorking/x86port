@@ -978,6 +978,65 @@ static void test_a_changed_host_control_word_retires_the_translations(void) {
 }
 
 /*
+ * An engine told the state its guest threads run under (a Windows thread's
+ * 0x027F) runs every translation in it and hands the caller's word back: the
+ * guest's 53-bit sum rounds 1 + 2^-60 to 1, two runs keep one translation set,
+ * and the host word after each run is the one before it.
+ */
+static void test_an_engine_runs_in_the_host_state_it_was_given(void) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+  static const uint8_t prog[] = {0xDD, 0x03, 0xDC, 0x43, 0x08, 0xDC, 0x23, 0xDD, 0x5B, 0x10, 0xEB, 0xFE};
+  const uint64_t one = 0x3FF0000000000000ull;
+  const uint64_t tiny = 0x3C30000000000000ull; /* 2^-60 */
+  const uint16_t double_precision = 0x027Fu;
+  X86pMem mem = guest_mem();
+  X86pCpu cpu;
+  X86pJitEngine *eng;
+  X86pJitEngineStats st;
+  uint16_t before = 0u;
+  uint16_t after = 0u;
+  uint64_t result = 1u;
+  unsigned run;
+  char reason[256];
+
+  memset(g_guest, 0x90, sizeof g_guest);
+  memcpy(g_guest, prog, sizeof prog);
+  memcpy(g_guest + 0x400u, &one, sizeof one);
+  memcpy(g_guest + 0x408u, &tiny, sizeof tiny);
+
+  reason[0] = '\0';
+  eng = x86p_jit_engine_create(&mem, 1u << 16, 256u, reason, (unsigned)sizeof reason);
+  CHECK(eng != NULL);
+  if (!eng) {
+    printf("    (%s)\n", reason);
+    return;
+  }
+  CHECK(x86p_jit_engine_set_host_state(eng, double_precision, reason, (unsigned)sizeof reason) == 1);
+  for (run = 0; run < 2u; run++) {
+    memset(g_guest + 0x410u, 0xCC, 8u);
+    seed(&cpu);
+    cpu.x87.control = double_precision;
+    __asm__ volatile("fnstcw %0" : "=m"(before));
+    CHECK(x86p_jit_engine_run(eng, &cpu, NULL, 16u, reason, (unsigned)sizeof reason) == kX86pRunBudget);
+    __asm__ volatile("fnstcw %0" : "=m"(after));
+    CHECK(after == before);
+    memcpy(&result, g_guest + 0x410u, sizeof result);
+    CHECK(result == 0u);
+    if (result != 0u) {
+      printf("    run %u stored %016llx\n", run, (unsigned long long)result);
+    }
+  }
+  x86p_jit_engine_stats(eng, &st);
+  CHECK(st.cache_flushes == 0u);
+  /* Translations exist now, made under that state: it can no longer change. */
+  CHECK(x86p_jit_engine_set_host_state(eng, 0x037Fu, reason, (unsigned)sizeof reason) == 0);
+  x86p_jit_engine_destroy(eng);
+#else
+  printf("    (no GNU x86-64 inline assembly to read the host control word: claims nothing)\n");
+#endif
+}
+
+/*
  * CHAINED TRANSFERS (jit_chain.h): a block exit jumping straight into the next
  * translation instead of returning to the dispatcher. Everything a dispatched
  * entry guarantees must still hold -- the same machine state, the step budget
@@ -2165,6 +2224,7 @@ int main(void) {
   RUN(test_intercept_contract_asks_only_where_it_can_fire);
   RUN(test_unsupported_instruction_is_a_product_refusal);
   RUN(test_a_changed_host_control_word_retires_the_translations);
+  RUN(test_an_engine_runs_in_the_host_state_it_was_given);
   RUN(test_chained_blocks_agree_with_the_interpreter);
   RUN(test_a_chained_cycle_keeps_the_budget_the_stop_and_invalidation);
   RUN(test_an_exit_with_changing_targets_transfers_through_the_front);

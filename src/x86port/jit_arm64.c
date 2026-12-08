@@ -61,6 +61,11 @@ uint32_t x86p_jit_host_state(void) {
   return 0u;
 }
 
+uint32_t x86p_jit_host_state_set(uint32_t state) {
+  (void)state;
+  return 0u;
+}
+
 static void say(char *buf, unsigned len, const char *fmt, ...) {
   va_list ap;
   if (!buf || len == 0) {

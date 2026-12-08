@@ -452,6 +452,11 @@ uint64_t x86p_jit_chain_transfer_limit(void);
  */
 uint32_t x86p_jit_host_state(void);
 
+/* Make `state` the host execution state and return the one it replaced, for
+   restoring. On x86-64 it loads the host x87 control word; elsewhere it does
+   nothing and returns 0. x86p_jit_engine_set_host_state is its one user. */
+uint32_t x86p_jit_host_state_set(uint32_t state);
+
 /* Whether this build has a backend for the host it was compiled for. Asked
    rather than assumed: on a host with no backend, translate() refuses instead
    of emitting bytes that are not instructions here. */

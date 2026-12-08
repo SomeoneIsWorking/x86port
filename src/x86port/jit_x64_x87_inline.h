@@ -110,6 +110,10 @@ typedef struct X87Inline {
    x86-64 backend's x86p_jit_host_state(). */
 uint32_t x87_inline_host_control(void);
 
+/* Load `control` as the host x87 control word and return the one it replaces;
+   nothing, and 0, where this unit emits nothing. */
+uint32_t x87_inline_set_host_control(uint32_t control);
+
 /* Bind the guards to the caller's helper sequence, which follows, and empty
    the host stack for its call. */
 void x87_inline_begin_slow(BlockCtx *c, X87Inline *fast);
