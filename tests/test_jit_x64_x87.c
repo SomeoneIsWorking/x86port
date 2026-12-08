@@ -231,6 +231,10 @@ static void run_case(const Case *k, void *code, X86pJitExit ok_exit) {
 #define FSTP_M64(d) 0xDD, 0x5B, (d)           /* DD /3 */
 #define FSTP_M32_FAULT 0xD9, 0x9E, 0, 0, 0, 0 /* D9 /3 [esi+disp32] */
 #define FLD_M32_FAULT 0xD9, 0x86, 0, 0, 0, 0  /* D9 /0 [esi+disp32] */
+#define FLD_M80(d) 0xDB, 0x6B, (d)            /* DB /5 */
+#define FSTP_M80(d) 0xDB, 0x7B, (d)           /* DB /7 */
+#define FLD_M80_FAULT 0xDB, 0xAE, 0, 0, 0, 0  /* DB /5 [esi+disp32] */
+#define FSTP_M80_FAULT 0xDB, 0xBE, 0, 0, 0, 0 /* DB /7 [esi+disp32] */
 #define MOV_EAX_EBX 0x89, 0xD8
 #define MOV_EAX_M_FAULT 0x8B, 0x86, 0, 0, 0, 0 /* 8B /r [esi+disp32] */
 #define SHL_EAX(n) 0xC1, 0xE0, (n)
@@ -407,6 +411,27 @@ static const Case kCases[] = {
      0},
     {"store from an empty stack to a bad address", CODE(FSTP_M32_FAULT, FSTP_M32(0)), 2, {F32_ONE}, 0},
     {"store from a full stack to a bad address", CODE(FLD_M32(0), FSTP_M32_FAULT), 2, {F32_ONE}, 0},
+
+    /* Ten-byte operands: 1.5 at [EBX], three at +12, out at +16. */
+    {"ten-byte load, arithmetic and store",
+     CODE(FLD_M80(0), FLD_M32(12), FMULP_ST_ST0(1), FSTP_M80(16), FLD_M80(16), FSTP_M80(0)),
+     6,
+     {0, 0xC0000000u, 0x3FFFu, F32_THREE},
+     0},
+    /* A signalling NaN and an unnormal (integer bit clear) are copied, not
+       converted, by the load and the store. */
+    {"ten-byte special encodings",
+     CODE(FLD_M80(0), FLD_M80(12), FSTP_M80(0), FSTP_M80(12)),
+     4,
+     {1u, 0x80000000u, 0x7FFFu, 0, 0x40000000u, 0x4000u},
+     0},
+    {"ten-byte store from an empty stack to a bad address", CODE(FSTP_M80_FAULT, FSTP_M80(0)), 2, {F32_ONE}, 0},
+    {"ten-byte store from a full stack to a bad address", CODE(FLD_M32(0), FSTP_M80_FAULT), 2, {F32_ONE}, 0},
+    {"ten-byte load fault with the mirror live",
+     CODE(FLD_M32(0), FLD_M32(4), FMUL_ST0_ST(1), FLD_M80_FAULT),
+     4,
+     {F32_ONE, F32_THREE},
+     0},
 
     /* The host-stack mirror: its depth limit, its reloads and its exits. */
     {"a chain deeper than the mirror",

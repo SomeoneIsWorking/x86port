@@ -422,6 +422,84 @@ void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   x87_inline_end(c, &fast);
 }
 
+/*
+ * FLD m80 / FSTP m80 -- the ten-byte operand, copied rather than converted.
+ *
+ * The x64 backend alone admits these: the AArch64 and wasm emitters hand a
+ * memory operand to their helpers as 64 bits, which ten bytes do not fit. Here
+ * the bytes are already addressable, so the load passes the operand's host
+ * pointer straight to jit_x87_push_f80 -- the decode every widened m32/m64
+ * operand above goes through -- and no inline mirror form exists for either,
+ * so emit_x87 flushes the mirror first.
+ *
+ * The store keeps the interpreter's order, as emit_x87_store_mem does: read
+ * ST(0), and only when it is not empty encode it, bounds-check the ten bytes,
+ * write them and pop. An empty ST(0) touches no memory and faults on nothing.
+ * The encoding crosses emit_mem_prepare_w in R9 (bytes 0-7) and R8 (bytes 8-9),
+ * which the address path does not touch.
+ */
+int x64_x87_m80_is_emittable(const X86pInsn *insn) {
+  const X86pOperand *o0 = &insn->operand[0];
+  return x87_values_are_emittable() && (insn->x87 == kX86pX87InsnLoad || insn->x87 == kX86pX87InsnStore) &&
+         !insn->x87_mem_int && insn->operands == 1 && o0->kind == kX86pOperandMem && o0->size == 10 && !o0->addr16;
+}
+
+int x64_x87_is_emittable(const X86pInsn *insn) {
+  return x87_register_is_emittable(insn) || x87_fn_is_emittable(insn) || x87_control_is_emittable(insn) ||
+         (insn->x87 == kX86pX87InsnWait && insn->operands == 0) || x87_load_is_emittable(insn) ||
+         x87_arith_is_emittable(insn) || x87_store_reg_is_emittable(insn) || x87_store_mem_is_emittable(insn) ||
+         x87_compare_mem_is_emittable(insn) || x87_constant_is_emittable(insn) || x87_status_ax_is_emittable(insn) ||
+         x87_clear_exceptions_is_emittable(insn) || x87_compare_flags_is_emittable(insn) ||
+         x64_x87_m80_is_emittable(insn);
+}
+
+/* ST(0) as its ten-byte encoding; 0, and nothing written, when it is empty. */
+static int jit_x87_top_f80(const X86pX87 *x87, uint8_t f80[10]) {
+  X86pX87Reg value;
+  if (!x86p_x87_get_raw(x87, 0, &value)) {
+    return 0;
+  }
+  x86p_x87_reg_to_f80(value, f80);
+  return 1;
+}
+
+static void emit_x87_m80(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
+  X86pEmit *e = c->e;
+  const X86pOperand *o0 = &insn->operand[0];
+  X86pEmitSite empty;
+  X86pEmitSite done;
+  int i;
+
+  if (insn->x87 == kX86pX87InsnLoad) {
+    emit_mem_prepare_w(c, o0, insn_eip, 10);
+    x87_lea_self(e);
+    x86p_emit_mov_r64_r64(e, X86P_JIT_HOST_ARG1, HOSTPTR_REG);
+    x87_call(e, (const void *)&jit_x87_push_f80);
+    return;
+  }
+  x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
+  x87_lea_self(e);
+  x87_lea_scratch(e, X86P_JIT_HOST_ARG1);
+  x87_call(e, (const void *)&jit_x87_top_f80);
+  x86p_emit_test_r32_r32(e, kX64Rax, kX64Rax);
+  empty = x86p_emit_jcc_rel32(e, 0x4u); /* jz: ST(0) empty -> no store, no pop, no fault */
+  x86p_emit_load64(e, kX64R9, kX64Rsp, x87_scratch_off());
+  x86p_emit_load16_zx(e, kX64R8, kX64Rsp, x87_scratch_off() + 8);
+  x86p_emit_alu_r64_imm8(e, kX64Add, kX64Rsp, 16);
+  emit_mem_prepare_w(c, o0, insn_eip, 10);
+  x86p_emit_store64(e, HOSTPTR_REG, 0, kX64R9);
+  x86p_emit_store16_reg(e, HOSTPTR_REG, 8, kX64R8);
+  for (i = 0; i < (int)insn->x87_pops; i++) {
+    x87_lea_self(e);
+    x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG1, 0u);
+    x87_call(e, (const void *)&x86p_x87_pop);
+  }
+  done = x86p_emit_jmp_rel32(e);
+  x86p_emit_bind(e, empty);
+  x86p_emit_alu_r64_imm8(e, kX64Add, kX64Rsp, 16);
+  x86p_emit_bind(e, done);
+}
+
 void emit_x87_control(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   const int32_t offset = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, control));
   emit_mem_prepare_w(c, &insn->operand[0], insn_eip, 2);
@@ -512,7 +590,9 @@ void emit_x87(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
     c->x87_kept = 1;
   } else {
     x87_cache_flush(c);
-    if (x87_fn_is_emittable(insn)) {
+    if (x64_x87_m80_is_emittable(insn)) {
+      emit_x87_m80(c, insn, insn_eip);
+    } else if (x87_fn_is_emittable(insn)) {
       emit_x87_fn(c, insn);
     } else if (x87_compare_flags_is_emittable(insn)) {
       emit_x87_compare_flags(c, insn);
