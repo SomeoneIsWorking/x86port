@@ -330,10 +330,14 @@ int inline_alu_shape(uint8_t alu, X86pHostAlu *host, X86pFlagKind *kind, int *wr
 /* A 32-bit ROL or ROR by an immediate or CL, emitted as the host rotate when its
    flags are dead (jit_flag_liveness.h); otherwise it goes to x86p_alu. */
 int rotate_is_inline(const X86pInsn *insn);
-/* A 32-bit ADC or SBB, emitted as host arithmetic on the derived carry when a
-   later instruction overwrites every flag before any is read. */
+/* A 32-bit ADC or SBB as the host instruction on the derived carry, recording the
+   host's EFLAGS as Explicit, or only the value when its flags are dead. */
 int carry_alu_is_inline(const X86pInsn *insn);
-void emit_carry_alu_flags_dead(BlockCtx *c, const X86pInsn *insn, int last_kind, uint32_t insn_eip);
+void emit_carry_alu(BlockCtx *c, const X86pInsn *insn, int last_kind, int flags_dead, uint32_t insn_eip);
+/* Records the EFLAGS word in `eflags` as the Explicit state x86p_flags_set_explicit stores. */
+void emit_flags_explicit(BlockCtx *c, X86pHostReg eflags);
+/* Whether emit_simd_bits records this instruction's flags as Explicit inline (COMISS, UCOMISS). */
+int simd_writes_explicit_flags(const X86pInsn *insn);
 void emit_rotate_flags_dead(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_alu_inline(BlockCtx *c,
                      const X86pInsn *insn,

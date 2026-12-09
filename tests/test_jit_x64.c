@@ -2004,6 +2004,102 @@ static void test_carry_alu_matches_the_interpreter(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/*
+ * CVTSI2SS, CVTSS2SI, CVTTSS2SI, COMISS and UCOMISS against the interpreter on
+ * the values where the host instruction and a careless model part: NaNs (quiet
+ * and signalling), infinities, signed zeros, a denormal, halves that round to
+ * even, values past the int32 range, and an integer float cannot hold exactly.
+ * Register and [EBX+disp8] sources; the compares' Explicit flag word is
+ * compared field by field.
+ */
+static void test_scalar_conversions_match_the_interpreter(void) {
+  static const uint32_t kFloats[] = {
+      0x00000000u, 0x80000000u, 0x3F800000u, 0x3FC00000u, 0x40200000u, 0xC0200000u, 0x406CCCCDu,
+      0xC06CCCCDu, 0x4F000000u, 0xCF000000u, 0x501502F9u, 0xD01502F9u, 0x7F800000u, 0xFF800000u,
+      0x7FC00000u, 0x7F800001u, 0xFFC00000u, 0x00000001u, 0x3F000000u, 0xBF000000u,
+  };
+  static const uint32_t kInts[] = {0u, 1u, 0xFFFFFFFFu, 0x7FFFFFFFu, 0x80000000u, 16777217u, 123456789u, 0xFF000001u};
+  static const struct {
+    uint8_t prefix, op;
+    const char *name;
+  } kForms[] = {
+      {0xF3u, 0x2Au, "CVTSI2SS"},
+      {0xF3u, 0x2Du, "CVTSS2SI"},
+      {0xF3u, 0x2Cu, "CVTTSS2SI"},
+      {0x00u, 0x2Fu, "COMISS"},
+      {0x00u, 0x2Eu, "UCOMISS"},
+  };
+  void *code = jit_x64_harness_code_alloc(65536);
+  uint64_t seed = 0xC0815Eull;
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  for (unsigned form = 0; form < sizeof kForms / sizeof kForms[0]; form++) {
+    const int from_int = form == 0u;
+    const unsigned nb = from_int ? sizeof kInts / sizeof kInts[0] : sizeof kFloats / sizeof kFloats[0];
+    const unsigned na = form >= 3u ? sizeof kFloats / sizeof kFloats[0] : 1u;
+    for (unsigned memory = 0; memory < 2u; memory++) {
+      for (unsigned ia = 0; ia < na; ia++) {
+        for (unsigned ib = 0; ib < nb; ib++) {
+          X86pMem mem = jit_x64_harness_mem(g_guest);
+          X86pCpu ci;
+          X86pCpu cj;
+          X86pJitBlock blk;
+          char reason[192];
+          uint32_t len = 0;
+          const uint32_t b = from_int ? kInts[ib] : kFloats[ib];
+          memset(g_guest, 0x90, GUEST_SIZE);
+          if (kForms[form].prefix != 0u) {
+            g_guest[len++] = kForms[form].prefix;
+          }
+          g_guest[len++] = 0x0Fu;
+          g_guest[len++] = kForms[form].op;
+          g_guest[len++] = memory ? 0x43u : 0xC1u; /* reg field 0: XMM0 or EAX; r/m: XMM1 or ECX, or [EBX+0x10] */
+          if (memory) {
+            g_guest[len++] = 0x10u;
+          }
+          /* PFRCP MM0, MM0 stops the block. */
+          g_guest[len] = 0x0Fu;
+          g_guest[len + 1u] = 0x0Fu;
+          g_guest[len + 2u] = 0xC0u;
+          g_guest[len + 3u] = 0x96u;
+          seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+          seed_cpu(&ci, seed);
+          memcpy(&ci.xmm[0][0], &kFloats[ia], 4);
+          memcpy(&ci.xmm[1][0], &b, 4);
+          ci.reg[kX86pEcx] = b;
+          memcpy(&g_guest[DATA_OFF + 0x10u], &b, 4);
+          cj = ci;
+          g_checks++;
+          if (jit_x64_harness_translate(&mem, GUEST_BASE, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+              blk.insns != 1u) {
+            g_failed++;
+            printf("    FAIL %s: not translated (%s)\n", kForms[form].name, reason);
+            continue;
+          }
+          memcpy(g_before, g_guest, GUEST_SIZE);
+          const X86pStepStatus interp_st = run_interp(&ci, &mem, 1u);
+          memcpy(g_after_interp, g_guest, GUEST_SIZE);
+          memcpy(g_guest, g_before, GUEST_SIZE);
+          const X86pJitExit jit_exit = x86p_jit_enter(&blk, &cj);
+          g_checks++;
+          if (!exit_agrees(jit_exit, interp_st, blk.stopper) || memcmp(g_after_interp, g_guest, GUEST_SIZE) != 0 ||
+              !same_state(&ci, &cj, kForms[form].name)) {
+            g_failed++;
+            printf("    FAIL %s memory %u a %08X b %08X: differs from the interpreter\n",
+                   kForms[form].name,
+                   memory,
+                   kFloats[ia],
+                   b);
+          }
+        }
+      }
+    }
+  }
+  jit_x64_harness_code_free(code, 65536);
+}
+
 static void test_unsupported_at_entry_produces_no_block(void) {
   void *code = jit_x64_harness_code_alloc(4096);
   X86pMem mem = jit_x64_harness_mem(g_guest);
@@ -2445,6 +2541,7 @@ int main(void) {
   RUN(test_xmm_moves_match_the_interpreter);
   RUN(test_rotates_match_the_interpreter);
   RUN(test_carry_alu_matches_the_interpreter);
+  RUN(test_scalar_conversions_match_the_interpreter);
   RUN(test_unsupported_at_entry_produces_no_block);
   RUN(test_block_stops_at_unsupported_with_eip_on_it);
   RUN(test_out_of_space_is_refused_not_truncated);

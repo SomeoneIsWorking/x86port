@@ -1011,7 +1011,11 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       } else {
         emit_simd_call(&ctx, &insn, pc);
       }
-      if (x86p_simd_writes_flags((X86pSimdOp)insn.simd)) {
+      if (simd_writes_explicit_flags(&insn)) {
+        /* Recorded inline as Explicit, as x86p_flags_set_explicit would. */
+        last_kind = (int)kX86pFlagsExplicit;
+        last_w = -1;
+      } else if (x86p_simd_writes_flags((X86pSimdOp)insn.simd)) {
         last_kind = -1;
         last_w = -1;
       }
@@ -1156,9 +1160,15 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       } else if (rotate_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
         /* Nothing recorded: the predecessor for the next carry-in is unchanged. */
         emit_rotate_flags_dead(&ctx, &insn, pc);
-      } else if (carry_alu_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
-        /* Nothing recorded, as for the rotate above. */
-        emit_carry_alu_flags_dead(&ctx, &insn, last_kind, pc);
+      } else if (carry_alu_is_inline(&insn)) {
+        const int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
+        emit_carry_alu(&ctx, &insn, last_kind, dead, pc);
+        /* Explicit, as x86p_alu records; a dead write recorded nothing, so the
+           predecessor for the next carry-in is unchanged. */
+        if (!dead) {
+          last_kind = (int)kX86pFlagsExplicit;
+          last_w = -1;
+        }
       } else {
         emit_alu_helper(&ctx, &insn, pc);
         if (insn.alu >= (uint8_t)kX86pAluShl && insn.alu <= (uint8_t)kX86pAluRcr) {
