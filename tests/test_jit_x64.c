@@ -1839,6 +1839,78 @@ static void test_xmm_moves_match_the_interpreter(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/*
+ * 32-bit ROL and ROR against the interpreter: by an immediate (including 0 and
+ * 31) and by CL, on each register and a memory operand. Followed by an ADD,
+ * which overwrites every flag, the rotate runs as the host rotate with no flag
+ * record; followed by an ADC, which reads CF, it must still record it.
+ */
+static void test_rotates_match_the_interpreter(void) {
+  static const uint8_t kCounts[] = {0u, 1u, 5u, 13u, 31u};
+  void *code = jit_x64_harness_code_alloc(65536);
+  uint64_t seed = 0x2071A7Eull;
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  for (unsigned digit = 0; digit < 2u; digit++) {          /* /0 ROL, /1 ROR */
+    for (unsigned form = 0; form < 6u; form++) {           /* five counts, then CL */
+      for (unsigned rm = 0; rm < 9u; rm++) {               /* 8: [EBX+disp8] */
+        for (unsigned reader = 0; reader < 2u; reader++) { /* ADD kills, ADC reads */
+          X86pMem mem = jit_x64_harness_mem(g_guest);
+          X86pCpu ci;
+          X86pCpu cj;
+          X86pJitBlock blk;
+          char reason[192];
+          uint32_t len = 0;
+          if (rm == 4u) {
+            continue; /* ESP */
+          }
+          memset(g_guest, 0x90, GUEST_SIZE);
+          g_guest[len++] = form < 5u ? 0xC1u : 0xD3u;
+          g_guest[len++] = (uint8_t)((rm == 8u ? 0x43u : 0xC0u | rm) | (digit << 3));
+          if (rm == 8u) {
+            g_guest[len++] = (uint8_t)(form * 4u);
+          }
+          if (form < 5u) {
+            g_guest[len++] = kCounts[form];
+          }
+          g_guest[len++] = reader ? 0x11u : 0x01u; /* ADC/ADD r/m32, r32 */
+          g_guest[len++] = 0xD8u;                  /* EAX, EBX */
+          /* PFRCP MM0, MM0 stops the block. */
+          g_guest[len] = 0x0Fu;
+          g_guest[len + 1u] = 0x0Fu;
+          g_guest[len + 2u] = 0xC0u;
+          g_guest[len + 3u] = 0x96u;
+          seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+          seed_cpu(&ci, seed);
+          seed_cpu(&cj, seed);
+          g_checks++;
+          if (jit_x64_harness_translate(&mem, GUEST_BASE, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+              blk.insns != 2u) {
+            g_failed++;
+            printf("    FAIL rotate /%u form %u rm %u: not translated (%s)\n", digit, form, rm, reason);
+            continue;
+          }
+          memcpy(g_before, g_guest, GUEST_SIZE);
+          const X86pStepStatus interp_st = run_interp(&ci, &mem, 2u);
+          memcpy(g_after_interp, g_guest, GUEST_SIZE);
+          memcpy(g_guest, g_before, GUEST_SIZE);
+          const X86pJitExit jit_exit = x86p_jit_enter(&blk, &cj);
+          g_checks++;
+          if (!exit_agrees(jit_exit, interp_st, blk.stopper) || memcmp(g_after_interp, g_guest, GUEST_SIZE) != 0 ||
+              !same_state(&ci, &cj, "rotate")) {
+            g_failed++;
+            printf(
+                "    FAIL rotate /%u form %u rm %u reader %u: differs from the interpreter\n", digit, form, rm, reader);
+          }
+        }
+      }
+    }
+  }
+  jit_x64_harness_code_free(code, 65536);
+}
+
 static void test_unsupported_at_entry_produces_no_block(void) {
   void *code = jit_x64_harness_code_alloc(4096);
   X86pMem mem = jit_x64_harness_mem(g_guest);
@@ -2278,6 +2350,7 @@ int main(void) {
   RUN(test_jit_matches_interpreter_on_generated_programs);
   RUN(test_jit_matches_interpreter_one_instruction_at_a_time);
   RUN(test_xmm_moves_match_the_interpreter);
+  RUN(test_rotates_match_the_interpreter);
   RUN(test_unsupported_at_entry_produces_no_block);
   RUN(test_block_stops_at_unsupported_with_eip_on_it);
   RUN(test_out_of_space_is_refused_not_truncated);

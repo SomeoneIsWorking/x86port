@@ -500,6 +500,47 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
   return (int)kind;
 }
 
+/*
+ * A 32-bit ROL or ROR whose flags no later instruction reads, as the host
+ * instruction. A rotate writes only CF and OF; a dead write means a later
+ * instruction overwrites every flag before anything reads one, so the flags it
+ * would have kept are as dead as the two it writes. What remains is the value,
+ * and the host rotate computes the guest's: both mask the count to five bits,
+ * and a zero count leaves the operand as it was. Nothing is recorded, so the
+ * tuple in memory is still the previous writer's, as for any elided store.
+ */
+int rotate_is_inline(const X86pInsn *insn) {
+  const X86pOperand *dst = &insn->operand[0];
+  const X86pOperand *src = &insn->operand[1];
+  return (insn->alu == (uint8_t)kX86pAluRol || insn->alu == (uint8_t)kX86pAluRor) && insn->operands == 2 &&
+         dst->size == 4 && (dst->kind == kX86pOperandReg || (dst->kind == kX86pOperandMem && !dst->addr16)) &&
+         (src->kind == kX86pOperandImm || (src->kind == kX86pOperandReg && src->reg == kX86pEcx));
+}
+
+void emit_rotate_flags_dead(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
+  X86pEmit *e = c->e;
+  const X86pOperand *dst = &insn->operand[0];
+  const X86pOperand *src = &insn->operand[1];
+  const X86pHostShift op = insn->alu == (uint8_t)kX86pAluRol ? kX64Rol : kX64Ror;
+  if (dst->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, dst, insn_eip, 4);
+    emit_load_w(e, kX64Rax, HOSTPTR_REG, 0, 4);
+  } else {
+    gpr_load(c, kX64Rax, dst->reg, 4);
+  }
+  if (src->kind == kX86pOperandImm) {
+    x86p_emit_shift_r32_imm8(e, op, kX64Rax, (uint8_t)(src->imm & 0x1Fu));
+  } else {
+    gpr_load(c, kX64Rcx, kX86pEcx, 1);
+    x86p_emit_shift_r32_cl(e, op, kX64Rax);
+  }
+  if (dst->kind == kX86pOperandMem) {
+    emit_store_w(e, HOSTPTR_REG, 0, kX64Rax, 4);
+  } else {
+    gpr_store(c, dst->reg, kX64Rax, 4);
+  }
+}
+
 void emit_cpu_transfer(BlockCtx *c, uint8_t op) {
   void (*fn)(X86pCpu *) = op == kX86pInsnSahf    ? x86p_cpu_sahf
                           : op == kX86pInsnLahf  ? x86p_cpu_lahf

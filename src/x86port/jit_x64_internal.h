@@ -327,6 +327,10 @@ void emit_loop(BlockCtx *c, const X86pInsn *insn, uint32_t target, uint32_t next
    block recorded, or -1; `flags_dead` skips the tuple a later instruction
    overwrites unread. */
 int inline_alu_shape(uint8_t alu, X86pHostAlu *host, X86pFlagKind *kind, int *writes_dest);
+/* A 32-bit ROL or ROR by an immediate or CL, emitted as the host rotate when its
+   flags are dead (jit_flag_liveness.h); otherwise it goes to x86p_alu. */
+int rotate_is_inline(const X86pInsn *insn);
+void emit_rotate_flags_dead(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_alu_inline(BlockCtx *c,
                      const X86pInsn *insn,
                      X86pHostAlu host,
