@@ -1911,6 +1911,99 @@ static void test_rotates_match_the_interpreter(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/*
+ * 32-bit ADC and SBB against the interpreter, after each kind of predecessor
+ * the carry-in derivation knows (none in the block, SUB from a CMP, ADD, and an
+ * INC that preserves CF), in register, memory-destination, memory-source and
+ * immediate forms. Followed by an ADD, which overwrites every flag, the
+ * operation runs as host arithmetic on the derived carry; followed by an ADC,
+ * which reads CF, it must still record its flags.
+ */
+static void test_carry_alu_matches_the_interpreter(void) {
+  static const uint8_t kPredecessors[][2] = {
+      {0u, 0u},       /* none: the carry comes from the state the block found */
+      {0x39u, 0xD8u}, /* CMP EAX, EBX */
+      {0x01u, 0xD1u}, /* ADD ECX, EDX */
+      {0x46u, 0x90u}, /* INC ESI; NOP */
+  };
+  static const uint8_t kOps[] = {0x11u, 0x19u, 0x13u, 0x1Bu, 0x83u, 0x83u};
+  void *code = jit_x64_harness_code_alloc(65536);
+  uint64_t seed = 0xCA22Bull;
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  for (unsigned pred = 0; pred < 4u; pred++) {
+    for (unsigned form = 0; form < 6u; form++) {
+      for (unsigned rm = 0; rm < 9u; rm++) {         /* 8: [EBX+disp8] */
+        for (unsigned same = 0; same < 2u; same++) { /* reg field EDX, or the r/m register itself */
+          for (unsigned reader = 0; reader < 2u; reader++) {
+            X86pMem mem = jit_x64_harness_mem(g_guest);
+            X86pCpu ci;
+            X86pCpu cj;
+            X86pJitBlock blk;
+            char reason[192];
+            uint32_t len = 0;
+            uint32_t insns = 2u;
+            const unsigned reg = form >= 4u ? (form == 4u ? 2u : 3u) : (same && rm < 8u ? rm : 2u);
+            if (rm == 4u || (same && (rm == 8u || form >= 4u))) {
+              continue;
+            }
+            memset(g_guest, 0x90, GUEST_SIZE);
+            if (pred != 0u) {
+              g_guest[len++] = kPredecessors[pred][0];
+              g_guest[len++] = kPredecessors[pred][1];
+              insns += kPredecessors[pred][1] == 0x90u ? 2u : 1u;
+            }
+            g_guest[len++] = kOps[form];
+            g_guest[len++] = (uint8_t)((rm == 8u ? 0x43u : 0xC0u | rm) | (reg << 3));
+            if (rm == 8u) {
+              g_guest[len++] = (uint8_t)(form * 4u);
+            }
+            if (form >= 4u) {
+              g_guest[len++] = (uint8_t)(0x80u + form * 7u + rm);
+            }
+            g_guest[len++] = reader ? 0x11u : 0x01u; /* ADC/ADD r/m32, r32 */
+            g_guest[len++] = 0xD8u;                  /* EAX, EBX */
+            /* PFRCP MM0, MM0 stops the block. */
+            g_guest[len] = 0x0Fu;
+            g_guest[len + 1u] = 0x0Fu;
+            g_guest[len + 2u] = 0xC0u;
+            g_guest[len + 3u] = 0x96u;
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            seed_cpu(&ci, seed);
+            seed_cpu(&cj, seed);
+            g_checks++;
+            if (jit_x64_harness_translate(&mem, GUEST_BASE, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+                blk.insns != insns) {
+              g_failed++;
+              printf("    FAIL carry pred %u form %u rm %u: not translated (%s)\n", pred, form, rm, reason);
+              continue;
+            }
+            memcpy(g_before, g_guest, GUEST_SIZE);
+            const X86pStepStatus interp_st = run_interp(&ci, &mem, insns);
+            memcpy(g_after_interp, g_guest, GUEST_SIZE);
+            memcpy(g_guest, g_before, GUEST_SIZE);
+            const X86pJitExit jit_exit = x86p_jit_enter(&blk, &cj);
+            g_checks++;
+            if (!exit_agrees(jit_exit, interp_st, blk.stopper) || memcmp(g_after_interp, g_guest, GUEST_SIZE) != 0 ||
+                !same_state(&ci, &cj, "carry alu")) {
+              g_failed++;
+              printf("    FAIL carry pred %u form %u rm %u same %u reader %u: differs from the interpreter\n",
+                     pred,
+                     form,
+                     rm,
+                     same,
+                     reader);
+            }
+          }
+        }
+      }
+    }
+  }
+  jit_x64_harness_code_free(code, 65536);
+}
+
 static void test_unsupported_at_entry_produces_no_block(void) {
   void *code = jit_x64_harness_code_alloc(4096);
   X86pMem mem = jit_x64_harness_mem(g_guest);
@@ -2351,6 +2444,7 @@ int main(void) {
   RUN(test_jit_matches_interpreter_one_instruction_at_a_time);
   RUN(test_xmm_moves_match_the_interpreter);
   RUN(test_rotates_match_the_interpreter);
+  RUN(test_carry_alu_matches_the_interpreter);
   RUN(test_unsupported_at_entry_produces_no_block);
   RUN(test_block_stops_at_unsupported_with_eip_on_it);
   RUN(test_out_of_space_is_refused_not_truncated);

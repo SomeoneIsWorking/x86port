@@ -541,6 +541,56 @@ void emit_rotate_flags_dead(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip
   }
 }
 
+/*
+ * A 32-bit ADC or SBB whose flags are dead. The flags are the whole reason the
+ * two go through x86p_alu (their eager EFLAGS word); with them dead, what is
+ * left is the value: a + b + CF or a - b - CF. CF comes from the same in-block
+ * derivation the inline ALU uses for carry_in, which mirrors x86p_flag_cf and
+ * asks it outright for an unknown predecessor. Nothing is recorded, so the
+ * tuple in memory is still the previous writer's and the next carry-in's
+ * predecessor is unchanged.
+ */
+int carry_alu_is_inline(const X86pInsn *insn) {
+  const X86pOperand *dst = &insn->operand[0];
+  const X86pOperand *src = &insn->operand[1];
+  return (insn->alu == (uint8_t)kX86pAluAdc || insn->alu == (uint8_t)kX86pAluSbb) && insn->operands == 2 &&
+         dst->size == 4 && (dst->kind == kX86pOperandReg || (dst->kind == kX86pOperandMem && !dst->addr16)) &&
+         (src->kind == kX86pOperandImm || src->kind == kX86pOperandReg ||
+          (src->kind == kX86pOperandMem && !src->addr16 && dst->kind == kX86pOperandReg));
+}
+
+void emit_carry_alu_flags_dead(BlockCtx *c, const X86pInsn *insn, int last_kind, uint32_t insn_eip) {
+  X86pEmit *e = c->e;
+  const X86pOperand *dst = &insn->operand[0];
+  const X86pOperand *src = &insn->operand[1];
+  const X86pHostAlu op = insn->alu == (uint8_t)kX86pAluAdc ? kX64Add : kX64Sub;
+  /* First, while the predecessor's tuple is intact; CARRY_REG survives the
+     memory operand's preparation, as in emit_alu_inline. */
+  c->flag_helper_calls += (unsigned)emit_compute_carry_in(c, last_kind);
+  /* The derivation writes only CARRY_REG's low byte on some arms (its own use
+     is a byte store); the arithmetic wants the whole register to be the bit. */
+  x86p_emit_alu_r32_imm32(e, kX64And, CARRY_REG, 1u);
+  if (dst->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, dst, insn_eip, 4);
+    emit_load_w(e, kX64Rax, HOSTPTR_REG, 0, 4);
+    emit_read_alu_src(c, kX64Rdx, src, 4);
+  } else if (src->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, src, insn_eip, 4);
+    emit_load_w(e, kX64Rdx, HOSTPTR_REG, 0, 4);
+    gpr_load(c, kX64Rax, dst->reg, 4);
+  } else {
+    emit_read_alu_src(c, kX64Rdx, src, 4);
+    gpr_load(c, kX64Rax, dst->reg, 4);
+  }
+  x86p_emit_alu_r32_r32(e, op, kX64Rax, kX64Rdx);
+  x86p_emit_alu_r32_r32(e, op, kX64Rax, CARRY_REG);
+  if (dst->kind == kX86pOperandMem) {
+    emit_store_w(e, HOSTPTR_REG, 0, kX64Rax, 4);
+  } else {
+    gpr_store(c, dst->reg, kX64Rax, 4);
+  }
+}
+
 void emit_cpu_transfer(BlockCtx *c, uint8_t op) {
   void (*fn)(X86pCpu *) = op == kX86pInsnSahf    ? x86p_cpu_sahf
                           : op == kX86pInsnLahf  ? x86p_cpu_lahf
