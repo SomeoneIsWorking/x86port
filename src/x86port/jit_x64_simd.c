@@ -153,6 +153,73 @@ static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   x86p_emit_movups_store(c->e, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16, kX64Xmm0);
 }
 
+/* CVTSI2SS xmm, r/m32; CVTSS2SI and CVTTSS2SI r32, xmm/m32; COMISS and UCOMISS xmm, xmm/m32. The
+   owner computes them in the host's default environment (simd_float.c): nearest-even, the
+   integer-indefinite 0x80000000 for an unrepresentable value, and for the compares an Explicit
+   word of ZF, PF and CF -- all three when unordered -- with OF, SF and AF clear, which is the
+   host instruction's own EFLAGS. */
+static int scalar_convert_is_emittable(const X86pInsn *insn) {
+  const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
+  if (insn->operands != 2) {
+    return 0;
+  }
+  switch (insn->simd) {
+  case kX86pSimdCvtsi2ss:
+    return xmm(d) && (gpr32(s) || narrow_mem(s, 4));
+  case kX86pSimdCvtss2si:
+  case kX86pSimdCvttss2si:
+    return gpr32(d) && (xmm(s) || narrow_mem(s, 4));
+  case kX86pSimdComiss:
+  case kX86pSimdUcomiss:
+    return xmm(d) && (xmm(s) || narrow_mem(s, 4));
+  default:
+    return 0;
+  }
+}
+
+static void emit_scalar_convert(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
+  X86pEmit *e = c->e;
+  const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
+  if (s->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, s, pc, 4);
+  }
+  if (insn->simd == kX86pSimdCvtsi2ss) {
+    const int32_t dst = (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16;
+    if (s->kind == kX86pOperandMem) {
+      x86p_emit_load32(e, kX64Rsi, HOSTPTR_REG, 0);
+    } else {
+      gpr_load(c, kX64Rsi, s->reg, 4);
+    }
+    x86p_emit_movups_load(e, kX64Xmm0, CPU_REG, dst);
+    x86p_emit_sse_rr(e, 0xF3u, 0x2Au, kX64Xmm0, (X86pHostXmm)kX64Rsi, 0, 0u); /* lanes 1-3 kept */
+    x86p_emit_movups_store(e, CPU_REG, dst, kX64Xmm0);
+    return;
+  }
+  /* The scalar operand into XMM1's lane 0: the compares and conversions read no other lane. */
+  if (s->kind == kX86pOperandMem) {
+    x86p_emit_movss_load(e, kX64Xmm1, HOSTPTR_REG, 0);
+  } else {
+    x86p_emit_movss_load(e, kX64Xmm1, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16);
+  }
+  if (insn->simd == kX86pSimdCvtss2si || insn->simd == kX86pSimdCvttss2si) {
+    x86p_emit_sse_rr(e, 0xF3u, insn->simd == kX86pSimdCvttss2si ? 0x2Cu : 0x2Du, kX64Rsi, kX64Xmm1, 0, 0u);
+    gpr_store(c, d->reg, kX64Rsi, 4);
+    return;
+  }
+  x86p_emit_movss_load(e, kX64Xmm0, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16);
+  x86p_emit_sse_rr(e, 0, insn->simd == kX86pSimdComiss ? 0x2Fu : 0x2Eu, kX64Xmm0, kX64Xmm1, 0, 0u);
+  /* LAHF puts SF ZF AF PF CF in AH; the compare cleared SF and AF. */
+  x86p_emit_byte(e, 0x9Fu);
+  x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rax, 8u);
+  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, X86P_ZF | X86P_PF | X86P_CF);
+  x86p_emit_alu_r32_imm32(e, kX64Or, kX64Rax, X86P_EFLAGS_FIXED);
+  emit_flags_explicit(c, kX64Rax);
+}
+
+int simd_writes_explicit_flags(const X86pInsn *insn) {
+  return (insn->simd == kX86pSimdComiss || insn->simd == kX86pSimdUcomiss) && scalar_convert_is_emittable(insn);
+}
+
 static int shuffles(X86pSimdOp op) {
   return op == kX86pSimdPshufd || op == kX86pSimdPshuflw || op == kX86pSimdPshufhw;
 }
@@ -178,7 +245,7 @@ static int int_is_emittable(const X86pInsn *insn) {
 }
 
 int simd_bits_is_emittable(const X86pInsn *insn) {
-  if (int_is_emittable(insn) || move_is_emittable(insn)) {
+  if (int_is_emittable(insn) || move_is_emittable(insn) || scalar_convert_is_emittable(insn)) {
     return 1;
   }
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
@@ -260,6 +327,10 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   }
   if (move_is_emittable(insn)) {
     emit_move(c, insn, pc);
+    return;
+  }
+  if (scalar_convert_is_emittable(insn)) {
+    emit_scalar_convert(c, insn, pc);
     return;
   }
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
