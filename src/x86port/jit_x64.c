@@ -1160,6 +1160,11 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       } else if (rotate_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
         /* Nothing recorded: the predecessor for the next carry-in is unchanged. */
         emit_rotate_flags_dead(&ctx, &insn, pc);
+      } else if (rotate_flags_live_is_inline(&insn, last_kind, last_w)) {
+        if (emit_rotate_flags_live(&ctx, &insn, last_kind, pc)) {
+          last_kind = (int)kX86pFlagsExplicit;
+          last_w = -1;
+        }
       } else if (carry_alu_is_inline(&insn)) {
         const int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
         emit_carry_alu(&ctx, &insn, last_kind, dead, pc);

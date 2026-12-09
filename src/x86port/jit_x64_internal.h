@@ -339,6 +339,11 @@ void emit_flags_explicit(BlockCtx *c, X86pHostReg eflags);
 /* Whether emit_simd_bits records this instruction's flags as Explicit inline (COMISS, UCOMISS). */
 int simd_writes_explicit_flags(const X86pInsn *insn);
 void emit_rotate_flags_dead(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
+/* The same rotate by a constant with its flags live, when the previous flag writer is this
+   block's ADD, SUB, logical op or Explicit word: the kept flags replayed on the host, CF and OF
+   computed, recorded as Explicit. Returns whether it recorded (0 for a zero count). */
+int rotate_flags_live_is_inline(const X86pInsn *insn, int last_kind, int last_w);
+int emit_rotate_flags_live(BlockCtx *c, const X86pInsn *insn, int last_kind, uint32_t insn_eip);
 void emit_alu_inline(BlockCtx *c,
                      const X86pInsn *insn,
                      X86pHostAlu host,
