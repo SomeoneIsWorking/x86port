@@ -1152,6 +1152,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
           last_kind = k;
           last_w = insn.operand[0].size;
         }
+      } else if (rotate_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
+        /* Nothing recorded: the predecessor for the next carry-in is unchanged. */
+        emit_rotate_flags_dead(&ctx, &insn, pc);
       } else {
         emit_alu_helper(&ctx, &insn, pc);
         if (insn.alu >= (uint8_t)kX86pAluShl && insn.alu <= (uint8_t)kX86pAluRcr) {
