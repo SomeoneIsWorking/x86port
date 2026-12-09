@@ -616,6 +616,86 @@ void emit_carry_alu(BlockCtx *c, const X86pInsn *insn, int last_kind, int flags_
   }
 }
 
+/*
+ * A 32-bit ROL or ROR by a constant whose flags are live. It writes CF and OF
+ * and keeps SF, ZF, AF and PF, which is why x86p_alu materialises the whole
+ * word (set_cf_of_only) and records it as Explicit. When the previous flag
+ * writer was emitted in this block, its tuple is in memory and its kind is
+ * known: replaying it on the host (ADD, CMP for SUB, TEST of the result for a
+ * logical op, whose AF the model clears) gives exactly the word x86p_eflags
+ * derives, and an Explicit predecessor is its own word. CF and OF are then the
+ * model's (alu.c): CF the bit rotated into place, OF the sign bit XOR CF for
+ * ROL and the top two bits' XOR for ROR, at every count.
+ */
+int rotate_flags_live_is_inline(const X86pInsn *insn, int last_kind, int last_w) {
+  if (!rotate_is_inline(insn) || insn->operand[1].kind != kX86pOperandImm) {
+    return 0;
+  }
+  return last_kind == (int)kX86pFlagsExplicit ||
+         (last_w == 4 &&
+          (last_kind == (int)kX86pFlagsAdd || last_kind == (int)kX86pFlagsSub || last_kind == (int)kX86pFlagsLogic));
+}
+
+int emit_rotate_flags_live(BlockCtx *c, const X86pInsn *insn, int last_kind, uint32_t insn_eip) {
+  X86pEmit *e = c->e;
+  const X86pOperand *dst = &insn->operand[0];
+  const int rol = insn->alu == (uint8_t)kX86pAluRol;
+  const uint8_t count = (uint8_t)(insn->operand[1].imm & 0x1Fu);
+  if (count == 0u) {
+    /* No flags written and the value kept: what the dead form emits. */
+    emit_rotate_flags_dead(c, insn, insn_eip);
+    return 0;
+  }
+  /* The access first: a refused one leaves every flag field as it was. */
+  if (dst->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, dst, insn_eip, 4);
+    emit_load_w(e, kX64Rsi, HOSTPTR_REG, 0, 4);
+  } else {
+    gpr_load(c, kX64Rsi, dst->reg, 4);
+  }
+  /* The kept flags, into RAX. */
+  if (last_kind == (int)kX86pFlagsExplicit) {
+    x86p_emit_load32(e, kX64Rax, CPU_REG, FLAG_A);
+  } else {
+    if (last_kind == (int)kX86pFlagsLogic) {
+      x86p_emit_load32(e, kX64Rax, CPU_REG, FLAG_R);
+      x86p_emit_test_r32_r32(e, kX64Rax, kX64Rax);
+    } else {
+      x86p_emit_load32(e, kX64Rax, CPU_REG, FLAG_A);
+      x86p_emit_alu_r32_mem(e, last_kind == (int)kX86pFlagsAdd ? kX64Add : kX64Cmp, kX64Rax, CPU_REG, FLAG_B);
+    }
+    x86p_emit_byte(e, 0x9Fu); /* LAHF */
+    x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rax, 8u);
+  }
+  x86p_emit_alu_r32_imm32(
+      e, kX64And, kX64Rax, X86P_SF | X86P_ZF | X86P_PF | (last_kind == (int)kX86pFlagsLogic ? 0u : X86P_AF));
+  x86p_emit_shift_r32_imm8(e, rol ? kX64Rol : kX64Ror, kX64Rsi, count);
+  /* CF into RDX, OF into RCX. */
+  x86p_emit_mov_r32_r32(e, kX64Rdx, kX64Rsi);
+  x86p_emit_mov_r32_r32(e, kX64Rcx, kX64Rsi);
+  if (rol) {
+    x86p_emit_alu_r32_imm32(e, kX64And, kX64Rdx, 1u);
+    x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rcx, 31u);
+    x86p_emit_alu_r32_r32(e, kX64Xor, kX64Rcx, kX64Rdx);
+  } else {
+    x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rdx, 31u);
+    x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rcx, 30u);
+    x86p_emit_alu_r32_imm32(e, kX64And, kX64Rcx, 1u);
+    x86p_emit_alu_r32_r32(e, kX64Xor, kX64Rcx, kX64Rdx);
+  }
+  x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rcx, 11u);
+  x86p_emit_alu_r32_r32(e, kX64Or, kX64Rax, kX64Rdx);
+  x86p_emit_alu_r32_r32(e, kX64Or, kX64Rax, kX64Rcx);
+  x86p_emit_alu_r32_imm32(e, kX64Or, kX64Rax, X86P_EFLAGS_FIXED);
+  emit_flags_explicit(c, kX64Rax);
+  if (dst->kind == kX86pOperandMem) {
+    emit_store_w(e, HOSTPTR_REG, 0, kX64Rsi, 4);
+  } else {
+    gpr_store(c, dst->reg, kX64Rsi, 4);
+  }
+  return 1;
+}
+
 void emit_cpu_transfer(BlockCtx *c, uint8_t op) {
   void (*fn)(X86pCpu *) = op == kX86pInsnSahf    ? x86p_cpu_sahf
                           : op == kX86pInsnLahf  ? x86p_cpu_lahf
