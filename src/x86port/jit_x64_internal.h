@@ -330,6 +330,10 @@ int inline_alu_shape(uint8_t alu, X86pHostAlu *host, X86pFlagKind *kind, int *wr
 /* A 32-bit ROL or ROR by an immediate or CL, emitted as the host rotate when its
    flags are dead (jit_flag_liveness.h); otherwise it goes to x86p_alu. */
 int rotate_is_inline(const X86pInsn *insn);
+/* A 32-bit ADC or SBB, emitted as host arithmetic on the derived carry when a
+   later instruction overwrites every flag before any is read. */
+int carry_alu_is_inline(const X86pInsn *insn);
+void emit_carry_alu_flags_dead(BlockCtx *c, const X86pInsn *insn, int last_kind, uint32_t insn_eip);
 void emit_rotate_flags_dead(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_alu_inline(BlockCtx *c,
                      const X86pInsn *insn,

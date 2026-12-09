@@ -274,9 +274,10 @@ static int can_emit(const X86pInsn *insn) {
     if (insn->alu > (uint8_t)kX86pAluTest) {
       return 0;
     }
-    /* ADC and SBB still call x86p_alu, which takes VALUES rather than a
-       pointer to the destination -- emit_alu stashes a memory destination's
-       host pointer in R12 across the call, exactly as the shifts above do. */
+    /* ADC and SBB call x86p_alu unless their flags are dead
+       (carry_alu_is_inline); it takes VALUES rather than a pointer to the
+       destination -- emit_alu stashes a memory destination's host pointer in
+       R12 across the call, exactly as the shifts above do. */
     if (insn->alu == (uint8_t)kX86pAluAdc || insn->alu == (uint8_t)kX86pAluSbb) {
       return insn->operands == 2 && mov_operand_ok(&insn->operand[0], insn->operand[0].size, 1) &&
              (insn->operand[0].kind != kX86pOperandMem || insn->operand[1].kind != kX86pOperandMem) &&
@@ -1155,6 +1156,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       } else if (rotate_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
         /* Nothing recorded: the predecessor for the next carry-in is unchanged. */
         emit_rotate_flags_dead(&ctx, &insn, pc);
+      } else if (carry_alu_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
+        /* Nothing recorded, as for the rotate above. */
+        emit_carry_alu_flags_dead(&ctx, &insn, last_kind, pc);
       } else {
         emit_alu_helper(&ctx, &insn, pc);
         if (insn.alu >= (uint8_t)kX86pAluShl && insn.alu <= (uint8_t)kX86pAluRcr) {
