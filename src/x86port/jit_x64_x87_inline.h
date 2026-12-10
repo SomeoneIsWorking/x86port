@@ -13,8 +13,9 @@
  * jump to the caller's existing helper sequence:
  *
  *   - a stack fault: an empty source, an empty destination, a full push slot;
- *   - a guest control word that differs from the host's, which the helpers
- *     answer with an FLDCW sandwich;
+ *   - a guest control word that unmasks an exception, which the helpers own
+ *     (one that only rounds or narrows differently is loaded around the
+ *     form's one host instruction, as the helpers' FLDCW sandwich does);
  *   - a divisor of zero, whose ZE status the helper owns;
  *   - an armed op census, which counts inside the helper.
  *

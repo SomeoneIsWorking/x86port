@@ -179,6 +179,13 @@ static void run_case(const Case *k, void *code, X86pJitExit ok_exit) {
   if (!host_x87_empty()) {
     fail(k->name, "the block left values on the host x87 stack");
   }
+  g_checks++;
+  if (x86p_jit_host_state() != blk.host_state) {
+    /* An inline form ran under the guest's control word and did not load the
+       host's back; restored so the cases after this one run under the host's. */
+    fail(k->name, "the block left the host x87 control word changed");
+    (void)x86p_jit_host_state_set(blk.host_state);
+  }
 
   g_checks++;
   if ((interp == kX86pStepMemoryFault) != (exit_code == kX86pJitExitMemoryFault) ||
@@ -382,6 +389,28 @@ static const Case kCases[] = {
      CODE(FLDCW(16), FLD_M32(0), FDIV_M32(4), FADD_M32(4), FSTP_M64(24)),
      5,
      {F32_ONE, F32_THREE, 0, 0, CW_SINGLE},
+     0},
+    /* The multiply, add and pop forms a truncating loop uses (D3DX's dithered
+       surface conversion), each rounding under the guest's word. */
+    {"products and sums under a truncating control word",
+     CODE(FLDCW(16),
+          FLD_M32(0),
+          FDIV_M32(4),
+          FLD_M32(4),
+          FMUL_ST0_ST(1),
+          FADDP_ST_ST0(1),
+          FMUL_M32(4),
+          FADD_M32(0),
+          FSTP_M64(24)),
+     9,
+     {F32_ONE, F32_THREE, 0, 0, CW_TRUNCATE},
+     0},
+    /* Back to the initial word within the block: the second quotient rounds to
+       nearest only if the host's word was restored after the first. */
+    {"a truncating control word and back",
+     CODE(FLDCW(16), FLD_M32(0), FDIV_M32(4), FSTP_M32(8), FLDCW(20), FLD_M32(0), FDIV_M32(4), FSTP_M32(12)),
+     8,
+     {0x40000000u, F32_THREE, 0, 0, CW_TRUNCATE, X86P_X87_CW_INIT},
      0},
 
     /* Control-word moves and FWAIT call nothing: the value they leave cached is still flushed. */
