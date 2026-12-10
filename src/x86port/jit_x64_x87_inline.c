@@ -183,7 +183,11 @@ static void regs_popped(X86pEmit *e) {
 /*
  * The helpers execute the guest's operation on the host FPU without touching
  * its control word only when the two already agree; otherwise they load the
- * guest's around the instruction. The inline path takes the first case only.
+ * guest's around the instruction. The inline path does the same, around its
+ * one host instruction, for a guest word whose exceptions are all masked: then
+ * the word decides only rounding and precision, and the host instruction under
+ * it is the helper's own. A guest word that unmasks an exception keeps the
+ * helper, because a host FPU running under it would trap.
  *
  * The host word is the one this block was translated under, as an immediate:
  * x86p_jit_enter and the engine's run refuse the block under any other, and no
@@ -191,11 +195,53 @@ static void regs_popped(X86pEmit *e) {
  * Reading it here instead cost an FNSTCW and a reload through the stack at
  * every x87 operation, about 9% of translated-code samples on the Dead Zone
  * route.
+ *
+ * Every guard comes before the word is switched, and operand faults are taken
+ * while a memory operand is prepared, also before it; so no path leaves
+ * between control_enter and control_leave, which hold only the instruction.
+ * D3DX's dithered surface conversion runs its whole loop under round toward
+ * zero, and took the helper at every operation before this.
  */
+#define kX87ExceptionMasks 0x3Fu
+
 static void guard_host_control(BlockCtx *c, X87Inline *fast) {
-  x86p_emit_load16_zx(c->e, kX64Rcx, CPU_REG, control_off());
-  x86p_emit_alu_r32_imm32(c->e, kX64Cmp, kX64Rcx, c->host_state);
+  X86pEmit *e = c->e;
+  X86pEmitSite same;
+  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, control_off());
+  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, c->host_state);
+  same = x86p_emit_jcc_rel32(e, kCcE);
+  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rcx, kX87ExceptionMasks);
+  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, kX87ExceptionMasks);
   note_slow(c, fast, kCcNe);
+  x86p_emit_bind(e, same);
+}
+
+/* The guest's control word loaded for the next host instruction, when it is
+   not the host's. Clobbers RCX and the host flags. */
+static void control_enter(BlockCtx *c) {
+  X86pEmit *e = c->e;
+  X86pEmitSite same;
+  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, control_off());
+  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, c->host_state);
+  same = x86p_emit_jcc_rel32(e, kCcE);
+  x86p_emit_x87_m(e, 0xD9u, 5u, CPU_REG, control_off()); /* fldcw */
+  x86p_emit_bind(e, same);
+}
+
+/* The host's control word back, after control_enter's instruction. The guest
+   word is unchanged by it, so the same comparison says whether it was
+   switched. Clobbers RCX and the host flags. */
+static void control_leave(BlockCtx *c) {
+  X86pEmit *e = c->e;
+  X86pEmitSite same;
+  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, control_off());
+  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, c->host_state);
+  same = x86p_emit_jcc_rel32(e, kCcE);
+  x86p_emit_mov_r32_imm32(e, kX64Rcx, c->host_state);
+  x86p_emit_push_r64(e, kX64Rcx);
+  x86p_emit_x87_m(e, 0xD9u, 5u, kX64Rsp, 0); /* fldcw [rsp] */
+  x86p_emit_pop_r64(e, kX64Rcx);
+  x86p_emit_bind(e, same);
 }
 
 /* The op census counts inside x86p_x87_arith_raw; while one is armed every
@@ -855,20 +901,24 @@ void x87_inline_arith(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
       if (divide) {
         guard_mirrored_nonzero(c, fast, reverse ? dst : src);
       }
+      control_enter(c);
       if (dst == 0u) {
         x86p_emit_x87_reg(e, 0xD8u, (uint8_t)(0xC0u | (st0_field(op, reverse) << 3) | src));
+        control_leave(c);
         mirror_dirty(c, 0u);
       } else if (pops) {
         /* fop st(dst), st(0) and pop: the result is host ST(dst - 1) now, and
            guest ST(dst - 1) once the guest pop below renumbers the stack. The
            popped ST(0) is dropped, as mirror_pop drops one. */
         x86p_emit_x87_reg(e, 0xDEu, (uint8_t)(0xC0u | (sti_field(op, reverse) << 3) | dst));
+        control_leave(c);
         c->x87_depth--;
         c->x87_dirty >>= 1;
         mirror_dirty(c, dst - 1u);
         emit_pop(e);
       } else {
         x86p_emit_x87_reg(e, 0xDCu, (uint8_t)(0xC0u | (sti_field(op, reverse) << 3) | dst));
+        control_leave(c);
         mirror_dirty(c, dst);
       }
       finish_fast(c, fast);
@@ -891,11 +941,13 @@ void x87_inline_arith(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
       guard_mirrored_nonzero(c, fast, 0u);
     }
     /* fop st(0), m: D8 m32 and DC m64 floats, DA m32 and DE m16 integers. */
+    control_enter(c);
     x86p_emit_x87_m(e,
                     insn->x87_mem_int ? (o0->size == 2 ? 0xDEu : 0xDAu) : (o0->size == 4 ? 0xD8u : 0xDCu),
                     st0_field(op, reverse),
                     HOSTPTR_REG,
                     0);
+    control_leave(c);
     mirror_dirty(c, 0u);
     finish_fast(c, fast);
   }
@@ -962,13 +1014,16 @@ void x87_inline_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, 
     emit_mem_prepare_w(c, o0, insn_eip, w);
     /* fst / fstp m32 (D9 /2, /3) or m64 (DD /2, /3). A popped value only the
        host has goes to its register too, through the ordinary pop. */
+    control_enter(c);
     if (insn->x87_pops && !(c->x87_dirty & 1u)) {
       x86p_emit_x87_m(e, w == 4 ? 0xD9u : 0xDDu, 3u, HOSTPTR_REG, 0);
+      control_leave(c);
       c->x87_depth--;
       c->x87_dirty >>= 1;
       emit_pop(e);
     } else {
       x86p_emit_x87_m(e, w == 4 ? 0xD9u : 0xDDu, 2u, HOSTPTR_REG, 0);
+      control_leave(c);
       pop_mirrored(c, insn->x87_pops);
     }
     finish_fast(c, fast);
@@ -1041,7 +1096,9 @@ void x87_inline_fn(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
     guard_host_control(c, fast);
     guard_occupied(c, fast, 0u);
     mirror_ensure(c, 1u);
+    control_enter(c);
     x86p_emit_x87_reg(e, 0xD9u, 0xFAu); /* fsqrt */
+    control_leave(c);
     mirror_dirty(c, 0u);
     x86p_emit_x87_reg(e, 0xDFu, 0xE0u); /* fnstsw ax */
     x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, X86P_X87_C1);
