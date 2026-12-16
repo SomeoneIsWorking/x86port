@@ -144,6 +144,11 @@ void x86p_emit_mov_r64_imm64(X86pEmit *e, X86pHostReg dst, uint64_t imm);
    helper that takes a pointer to part of it. */
 void x86p_emit_lea64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp);
 
+/* lea r64, [base + index] -- a guest access's host address, from the
+   mapping's base and the zero-extended 32-bit offset into it. `index` may
+   not be RSP, which the encoding cannot name as an index. */
+void x86p_emit_lea64_index(X86pEmit *e, X86pHostReg dst, X86pHostReg base, X86pHostReg index);
+
 /*
  * lea r64, [rip + disp32] -- the address of something else in THIS buffer.
  *

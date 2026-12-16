@@ -462,7 +462,7 @@ static void emit_leave(BlockCtx *c, uint32_t insn_eip) {
   gpr_load(c, EA_REG, kX86pEbp, 4);
   gpr_store(c, kX86pEsp, EA_REG, 4);
   emit_bounds_check(c, 4, insn_eip);
-  emit_host_pointer(c->e, &c->plan);
+  emit_host_pointer(c);
   x86p_emit_load32(c->e, kX64Rsi, HOSTPTR_REG, 0);
   x86p_emit_alu_r32_imm32(c->e, kX64Add, EA_REG, 4u);
   gpr_store(c, kX86pEsp, EA_REG, 4);
@@ -521,6 +521,7 @@ static void emit_div32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int
   x86p_emit_call_r64(c->e, kX64Rax);
   x86p_emit_test_r32_r32(c->e, kX64Rax, kX64Rax);
   x86p_emit_mov_r32_imm32(c->e, FAULTPC_REG, insn_eip);
+  c->membase_live = 0; /* FAULTPC_REG is MEMBASE_REG */
   failed = x86p_emit_jcc_rel32(c->e, (unsigned)kX86pCondZ);
   note_divide_fault(c, failed);
 }
@@ -605,7 +606,7 @@ void emit_push_rsi(BlockCtx *c, uint32_t insn_eip) {
   gpr_load(c, EA_REG, kX86pEsp, 4);
   x86p_emit_alu_r32_imm32(c->e, kX64Sub, EA_REG, 4u);
   emit_bounds_check(c, 4, insn_eip);
-  emit_host_pointer(c->e, &c->plan);
+  emit_host_pointer(c);
   x86p_emit_store32(c->e, HOSTPTR_REG, 0, kX64Rsi);
   /* The bounds check preserves EA_REG, so the new ESP is still here and needs
      no second computation. */
@@ -634,7 +635,7 @@ static void emit_push(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
 static void emit_pop_rsi(BlockCtx *c, uint32_t insn_eip) {
   gpr_load(c, EA_REG, kX86pEsp, 4);
   emit_bounds_check(c, 4, insn_eip);
-  emit_host_pointer(c->e, &c->plan);
+  emit_host_pointer(c);
   x86p_emit_load32(c->e, kX64Rsi, HOSTPTR_REG, 0);
 
   x86p_emit_mov_r32_r32(c->e, kX64Rdx, EA_REG);

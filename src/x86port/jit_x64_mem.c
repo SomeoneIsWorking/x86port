@@ -167,10 +167,13 @@ void emit_bounds_check(BlockCtx *c, int w, uint32_t insn_eip) {
    and writing a 32-bit register zero-extends, so the 64-bit add gets a clean
    offset. An identity mapping's offset IS the guest address, and the 32-bit
    move zero-extends it into the pointer without a base to add. A base below
-   2 GB is a sign-extended disp32, so one lea (7 bytes) replaces the 10-byte
-   immediate load and its add: an access is emitted in every translated block,
-   and the hot path is bound by instruction fetch. */
-void emit_host_pointer(X86pEmit *e, const MemPlan *plan) {
+   2 GB is a sign-extended disp32, so one lea (7 bytes) does it. A base above
+   that is held in MEMBASE_REG (jit_x64_internal.h, THE MAPPING BASE
+   REGISTER), loaded when the block's flow has not loaded it since the last
+   call or bound jump, and the pointer is one lea from it. */
+void emit_host_pointer(BlockCtx *c) {
+  X86pEmit *e = c->e;
+  const MemPlan *plan = &c->plan;
   if (plan_is_identity(plan)) {
     x86p_emit_mov_r32_r32(e, HOSTPTR_REG, EA_REG);
     return;
@@ -179,8 +182,12 @@ void emit_host_pointer(X86pEmit *e, const MemPlan *plan) {
     x86p_emit_lea64(e, HOSTPTR_REG, plan_offset_reg(plan), (int32_t)plan->host);
     return;
   }
-  x86p_emit_mov_r64_imm64(e, HOSTPTR_REG, plan->host);
-  x86p_emit_alu_r64_r64(e, kX64Add, HOSTPTR_REG, plan_offset_reg(plan));
+  if (!c->membase_live || c->membase_epoch != block_flow_epoch(e)) {
+    x86p_emit_mov_r64_imm64(e, MEMBASE_REG, plan->host);
+    c->membase_live = 1;
+    c->membase_epoch = block_flow_epoch(e);
+  }
+  x86p_emit_lea64_index(e, HOSTPTR_REG, MEMBASE_REG, plan_offset_reg(plan));
 }
 
 void note_fault(BlockCtx *c, X86pEmitSite site, uint32_t eip) {
@@ -213,5 +220,5 @@ void note_divide_fault(BlockCtx *c, X86pEmitSite site) {
 void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w) {
   emit_effective_address(c, o);
   emit_bounds_check(c, w, insn_eip);
-  emit_host_pointer(c->e, &c->plan);
+  emit_host_pointer(c);
 }

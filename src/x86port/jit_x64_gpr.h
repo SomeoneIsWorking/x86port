@@ -44,6 +44,9 @@
  *
  * The XMM slots are caller-saved, so the call that ends the live set is also
  * what clobbers them.
+ *
+ * The checked build also compares MEMBASE_REG, while the block holds it, with
+ * the mapping's base (jit_x64_internal.h, THE MAPPING BASE REGISTER).
  */
 #ifndef X86PORT_JIT_X64_GPR_H
 #define X86PORT_JIT_X64_GPR_H

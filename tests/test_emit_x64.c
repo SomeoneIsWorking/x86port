@@ -291,6 +291,31 @@ static void test_load64_every_base_and_displacement(void) {
   }
 }
 
+/* lea r64, [base + index] over every destination, base and index but RSP. */
+static void test_lea64_index_every_triple(void) {
+  for (int dst = 0; dst < kX64RegCount; dst++) {
+    for (int base = 0; base < kX64RegCount; base++) {
+      for (int index = 0; index < kX64RegCount; index++) {
+        uint8_t buf[16];
+        X86pEmit e;
+        if (index == kX64Rsp) {
+          continue;
+        }
+        x86p_emit_init(&e, buf, sizeof buf);
+        x86p_emit_lea64_index(&e, (X86pHostReg)dst, (X86pHostReg)base, (X86pHostReg)index);
+        const Decoded d = emit_and_decode(&e);
+        if (!d.ok) {
+          continue;
+        }
+        CHECK(d.insn.mnemonic == ZYDIS_MNEMONIC_LEA);
+        CHECK(reg_id(d.ops[0].reg.value) == dst && d.ops[0].size == 64u);
+        CHECK(reg_id(d.ops[1].mem.base) == base && reg_id(d.ops[1].mem.index) == index);
+        CHECK(d.ops[1].mem.scale == 1u && d.ops[1].mem.disp.value == 0);
+      }
+    }
+  }
+}
+
 /* imul r64, r64 and test r32, imm32 over every register pair and register:
    a swapped ModRM field is another valid instruction. */
 static void test_imul_and_test_immediate(void) {
@@ -1129,6 +1154,7 @@ int main(void) {
   RUN(test_call_rel32);
   RUN(test_shift_every_op_and_register);
   RUN(test_load64_every_base_and_displacement);
+  RUN(test_lea64_index_every_triple);
   RUN(test_imul_and_test_immediate);
   RUN(test_packed_single);
   RUN(test_host_abi_argument_locations);

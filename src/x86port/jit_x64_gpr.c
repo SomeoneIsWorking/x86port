@@ -170,6 +170,7 @@ void gpr_forget(BlockCtx *c) {
   refresh(c);
   c->gpr_live = 0u;
   c->xmm_live = 0u;
+  c->membase_live = 0; /* MEMBASE_REG too (jit_x64_internal.h) */
 }
 
 void gpr_check(BlockCtx *c) {
@@ -177,6 +178,7 @@ void gpr_check(BlockCtx *c) {
   int r;
   refresh(c);
   const int flag_word_current = c->flag_word_known && c->flag_word_epoch == block_flow_epoch(c->e);
+  const int membase_current = c->membase_live && c->membase_epoch == block_flow_epoch(c->e);
   for (r = 0; r < 8; r++) {
     X86pHostReg host;
     X86pEmitSite agrees;
@@ -204,11 +206,23 @@ void gpr_check(BlockCtx *c) {
     x86p_emit_byte(c->e, 0x0Bu);
     x86p_emit_bind(c->e, agrees);
   }
-  /* Those binds join no other path: the set, and a proven flag kind, are as
-     good as before them. */
+  if (membase_current) {
+    X86pEmitSite agrees;
+    x86p_emit_mov_r64_imm64(c->e, kX64Rax, c->plan.host);
+    x86p_emit_alu_r64_r64(c->e, kX64Cmp, MEMBASE_REG, kX64Rax);
+    agrees = x86p_emit_jcc_rel32(c->e, kCcE);
+    x86p_emit_byte(c->e, 0x0Fu); /* ud2 */
+    x86p_emit_byte(c->e, 0x0Bu);
+    x86p_emit_bind(c->e, agrees);
+  }
+  /* Those binds join no other path: the set, a proven flag kind and the
+     mapping base are as good as before them. */
   c->gpr_epoch = block_flow_epoch(c->e);
   if (flag_word_current) {
     c->flag_word_epoch = c->gpr_epoch;
+  }
+  if (membase_current) {
+    c->membase_epoch = c->gpr_epoch;
   }
 #else
   (void)c;

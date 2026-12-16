@@ -163,6 +163,19 @@ void x86p_emit_lea64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t dis
   modrm_mem(e, dst, base, disp);
 }
 
+/* REX.W 8D /r with a SIB byte: scale 1, `index`, `base`. A base whose low
+   bits are 101 (RBP, R13) has no mod-00 form, so it takes a zero disp8. */
+void x86p_emit_lea64_index(X86pEmit *e, X86pHostReg dst, X86pHostReg base, X86pHostReg index) {
+  const unsigned no_disp = ((unsigned)base & 7u) != 5u;
+  put(e, (uint8_t)(0x48u | (((unsigned)dst >> 3) << 2) | (((unsigned)index >> 3) << 1) | ((unsigned)base >> 3)));
+  put(e, 0x8Du);
+  put(e, (uint8_t)((no_disp ? 0x00u : 0x40u) | (((unsigned)dst & 7u) << 3) | 4u));
+  put(e, (uint8_t)((((unsigned)index & 7u) << 3) | ((unsigned)base & 7u)));
+  if (!no_disp) {
+    put(e, 0u);
+  }
+}
+
 void x86p_emit_lea_rip(X86pEmit *e, X86pHostReg dst, size_t target_off) {
   size_t end;
   int64_t disp;

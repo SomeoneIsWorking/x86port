@@ -33,6 +33,10 @@ typedef enum X86pJitHostAbi {
 #define X86P_JIT_HOST_CALL_FRAME_BYTES 0
 #endif
 
+/* R10 is an argument register under neither ABI, and volatile under both:
+ * the backend keeps the guest mapping's base there (MEMBASE_REG,
+ * jit_x64_internal.h), so an argument list must never grow into it. */
+
 /* Explicit variants are exposed to the emitter test so both ABIs are proven
  * on every host, rather than leaving Win64 byte structure to a Windows-only
  * test that cannot distinguish a bad sequence until it executes. */

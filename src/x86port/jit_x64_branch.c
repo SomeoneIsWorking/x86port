@@ -362,7 +362,7 @@ void emit_call_indirect(BlockCtx *c, const X86pInsn *insn, uint32_t return_eip, 
 void emit_ret(BlockCtx *c, uint32_t release, uint32_t insn_eip) {
   gpr_load(c, EA_REG, kX86pEsp, 4);
   emit_bounds_check(c, 4, insn_eip);
-  emit_host_pointer(c->e, &c->plan);
+  emit_host_pointer(c);
   x86p_emit_load32(c->e, kX64Rsi, HOSTPTR_REG, 0);
 
   x86p_emit_mov_r32_r32(c->e, kX64Rdx, EA_REG);

@@ -755,7 +755,7 @@ static void emit_bit_string_prepare(BlockCtx *c, const X86pOperand *dst, const X
   x86p_emit_shift_r32_imm8(c->e, kX64Shl, ADDR_TMP, 2u);
   x86p_emit_alu_r32_r32(c->e, kX64Add, EA_REG, ADDR_TMP);
   emit_bounds_check(c, 4, pc);
-  emit_host_pointer(c->e, &c->plan);
+  emit_host_pointer(c);
 }
 
 void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {

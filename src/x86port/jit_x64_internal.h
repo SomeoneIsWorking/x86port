@@ -36,6 +36,35 @@
 #define HOSTPTR_REG kX64R11 /* the host address it maps to */
 #define FAULTPC_REG kX64R10 /* guest EIP to report if the access faults */
 /*
+ * THE MAPPING BASE REGISTER. A mapping whose host base is above 2 GB, as a
+ * 64-bit process's reservation is, cannot be a lea displacement, so its base
+ * is a 64-bit immediate. It is loaded into MEMBASE_REG once and each access's
+ * host address is one lea from it, instead of an immediate load and an add
+ * per access.
+ *
+ * R10, a scratch register, because no other is left: under both host ABIs the
+ * block keeps RBX (the CPU), R12, R13 and RBP (the guest register cache) and
+ * R14 and R15 (the x87 cache) callee-saved, and Win64's other two, RSI and
+ * RDI, are this emitter's scratch. Taking one of those six would shrink a
+ * cache. R10 is an argument register under neither ABI, so setting up a
+ * helper's arguments never touches it, and no emitter uses it as scratch. A
+ * call clobbers it, so like the register cache it is live only between a
+ * call or a bound jump and the next (BlockCtx.membase_epoch, and gpr_forget
+ * at a position a later jump returns to), and the first access after that
+ * loads it again: once per block entry in a block that calls nothing.
+ *
+ * FAULTPC_REG is the same register. It is written only on a path that leaves
+ * the block through a fault stub, or, after the divide helper's call, where
+ * the base is already dead.
+ *
+ * The lea into HOSTPTR_REG is still one instruction per access: the access
+ * emitters address [HOSTPTR_REG + 0]. Folding [MEMBASE_REG + offset] into
+ * each access instead needs every emitter that reuses RAX or R11 between its
+ * pointer and its access to name the pair; that is the next step if the lea
+ * ranks.
+ */
+#define MEMBASE_REG kX64R10
+/*
  * ADDR_TMP and CARRY_REG must be DIFFERENT registers, and that is a correctness
  * constraint rather than a preference. The carry-in bit is computed before the
  * address -- it reads the OLD flag state, which the operation is about to
@@ -136,6 +165,10 @@ typedef struct BlockCtx {
   uint8_t xmm_slot[8];
   unsigned xmm_slots;
   unsigned xmm_live;
+  /* Whether MEMBASE_REG holds plan.host, and the flow epoch when it was
+     loaded. */
+  int membase_live;
+  unsigned membase_epoch;
   /* The kind word the block last stored to the flag record, and the flow
      epoch when it did; see THE PROOF in jit_x64_cond.c. */
   int flag_word_known;
@@ -193,7 +226,7 @@ void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, in
 void emit_address_parts(BlockCtx *c, const X86pOperand *o);
 void emit_effective_address(BlockCtx *c, const X86pOperand *o);
 void emit_bounds_check(BlockCtx *c, int w, uint32_t insn_eip);
-void emit_host_pointer(X86pEmit *e, const MemPlan *plan);
+void emit_host_pointer(BlockCtx *c);
 /* The tail bytes of one memory-fault trampoline: MOV r10d, imm32 and a JMP
    rel32 to the shared stub. */
 #define FAULT_TRAMPOLINE_BYTES 11u
