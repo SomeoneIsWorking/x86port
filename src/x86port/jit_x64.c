@@ -894,8 +894,16 @@ static X86pJitStatus translate(const X86pMem *mem,
     }
 
     /* What the dead-flag scan needs, as the emit loop stands at this instruction. */
-    const X86pJitFlagScan flag_scan = {
-        mem, eip, boundary, boundary_user, count, MAX_INSNS, e.len + ctx.fault_tail_bytes, code_cap, can_emit};
+    const X86pJitFlagScan flag_scan = {mem,
+                                       eip,
+                                       boundary,
+                                       boundary_user,
+                                       count,
+                                       MAX_INSNS,
+                                       e.len + ctx.fault_tail_bytes + flush_bytes,
+                                       code_cap,
+                                       can_emit,
+                                       plan_defers_writes(&ctx.plan)};
 
     switch (insn.op) {
     case kX86pInsnNop:

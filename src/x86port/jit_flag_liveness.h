@@ -39,6 +39,17 @@
  * loop would stop, and `can_emit` is the backend's own translation gate, so a
  * store is never dropped on the strength of a successor that ends up in the
  * next block instead.
+ *
+ * MEMORY THAT CANNOT FAULT TO THE GUEST. A memory operand stops the scan only
+ * because a fault there would deliver the stale tuple to the guest. Where the
+ * backend says no access faults to the guest (`memory_unobserved`: the x64
+ * JIT's guarded whole-space mapping, plan_defers_writes in
+ * jit_x64_internal.h), a host fault is fatal and nothing observes flags
+ * inside a block, so the forms that only move data scan through with any
+ * operands -- MOV, MOVZX, MOVSX, XCHG, PUSH and POP of a register, memory or
+ * immediate, and the SIMD forms that neither read nor write EFLAGS -- and an
+ * ALU killer may have a memory operand. Anything that delivers a fault of its
+ * own (DIV, a string form, x87) still stops it.
  */
 typedef int (*X86pJitCanEmitFn)(const X86pInsn *insn);
 
@@ -52,6 +63,8 @@ typedef struct X86pJitFlagScan {
   size_t code_len;
   size_t code_cap;
   X86pJitCanEmitFn can_emit;
+  /* 1 when no guest memory access in the block can fault to the guest. */
+  int memory_unobserved;
 } X86pJitFlagScan;
 
 int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc);

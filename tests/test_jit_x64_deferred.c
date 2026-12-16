@@ -17,6 +17,10 @@
  *
  * Two mappings must not defer at all: a whole-space span without a guard,
  * and a bounded span, whose faults reach the guest with exact state.
+ *
+ * The same mapping kind lets a flag record die across memory moves
+ * (jit_flag_liveness.h), so the programs also read flags past loads, stores,
+ * PUSH and POP, and the block's code is checked for the record it drops.
  */
 #include "cpu.h"
 #include "exec.h"
@@ -92,7 +96,7 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
   const uint8_t xx = (uint8_t)(0xC0u | (xd << 3) | xs);
   const uint8_t disp = (uint8_t)((r >> 32) & 0x70u);
   uint32_t k = *n;
-  switch ((r >> 40) % 36u) {
+  switch ((r >> 40) % 38u) {
   case 0: /* MOV r32, imm32 */
     p[k++] = (uint8_t)(0xB8u + d);
     put_u32(p + k, (uint32_t)(r >> 3));
@@ -246,6 +250,37 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
     put(p, &k, (const uint8_t[]){0x39u, rr, 0x0Fu, (uint8_t)(0x90u + ((r >> 48) & 15u)), (uint8_t)(0xC0u | d)}, 5u);
     *n = k;
     return 2u;
+  case 35: /* MOV [EBP + disp8], r32 ; PUSH r32 ; POP r32 ; SETcc r8: the flags
+             of whatever wrote them before, read past memory moves */
+    put(p,
+        &k,
+        (const uint8_t[]){0x89u,
+                          (uint8_t)(0x45u | (s << 3)),
+                          disp,
+                          (uint8_t)(0x50u + s),
+                          (uint8_t)(0x58u + d),
+                          0x0Fu,
+                          (uint8_t)(0x90u + ((r >> 48) & 15u)),
+                          (uint8_t)(0xC0u | gpr(r >> 52))},
+        8u);
+    *n = k;
+    return 4u;
+  case 36: /* MOVZX r32, byte [EBP + disp8] ; MOVAPS x, [EBP + disp8] ; ADC r32, r32 */
+    put(p,
+        &k,
+        (const uint8_t[]){0x0Fu,
+                          0xB6u,
+                          (uint8_t)(0x45u | (d << 3)),
+                          (uint8_t)(disp + 3u),
+                          0x0Fu,
+                          0x28u,
+                          (uint8_t)(0x45u | (xd << 3)),
+                          disp,
+                          0x11u,
+                          rr},
+        10u);
+    *n = k;
+    return 3u;
   default:
     if ((r >> 48) & 1u) { /* FLD1 ; FSTP ST0 */
       put(p, &k, (const uint8_t[]){0xD9u, 0xE8u, 0xDDu, 0xD8u}, 4u);
@@ -436,6 +471,43 @@ static void test_fault_delivering_mappings_store_every_write(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/* ADD ; memory moves ; SUB: in the guarded whole-space mapping the moves
+   cannot fault to the guest, so ADD's flag record is dead and only SUB's
+   kind word is stored. In a bounded mapping a fault at a move would show the
+   ADD's flags, so both are. */
+static void test_flag_records_die_across_memory_moves(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  /* ADD EAX, ECX ; MOV [EBP+4], EAX ; MOVZX EDX, byte [EBP+8] ; PUSH EAX ;
+     POP EBX ; MOVAPS XMM1, [EBP+16] ; SUB EAX, EDX ; PFRCP */
+  static const uint8_t kProgram[] = {0x01u, 0xC8u, 0x89u, 0x45u, 0x04u, 0x0Fu, 0xB6u, 0x55u, 0x08u, 0x50u, 0x5Bu,
+                                     0x0Fu, 0x28u, 0x4Du, 0x10u, 0x29u, 0xD0u, 0x0Fu, 0x0Fu, 0xC0u, 0x96u};
+  memcpy(g_space + CODE_AT, kProgram, sizeof kProgram);
+  unsigned kinds[2] = {0u, 0u};
+  for (int bounded = 0; bounded < 2; bounded++) {
+    X86pMem mem = whole_space(16u);
+    if (bounded) {
+      mem.size = LOW_BYTES;
+    }
+    X86pJitBlock blk;
+    char reason[192] = {0};
+    CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+    CHECK(blk.insns == 7u);
+    /* The kind word is a 16-bit immediate store through RBX: 66 C7 43 disp8. */
+    const uint8_t *bytes = (const uint8_t *)blk.entry;
+    for (size_t i = 0; i + 3u <= blk.host_bytes; i++) {
+      kinds[bounded] += bytes[i] == 0x66u && bytes[i + 1u] == 0xC7u && bytes[i + 2u] == 0x43u;
+    }
+  }
+  printf("    kind word stores: %u guarded, %u bounded\n", kinds[0], kinds[1]);
+  CHECK(kinds[0] == 1u);
+  CHECK(kinds[1] == 2u);
+  jit_x64_harness_code_free(code, 65536);
+}
+
 int main(void) {
   const size_t span = (size_t)UINT32_MAX + 1u + GUARD;
   void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -452,6 +524,8 @@ int main(void) {
   test_deferred_writes_match_the_interpreter();
   printf("test_fault_delivering_mappings_store_every_write\n");
   test_fault_delivering_mappings_store_every_write();
+  printf("test_flag_records_die_across_memory_moves\n");
+  test_flag_records_die_across_memory_moves();
   munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

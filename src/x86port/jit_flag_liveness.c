@@ -2,6 +2,7 @@
 #include "jit_flag_liveness.h"
 
 #include "alu.h"
+#include "simd.h"
 
 /* An ALU operation that rewrites every flag from its own operands, reading
    none: ADC and SBB write them all too, but read CF first. */
@@ -20,9 +21,28 @@ static int alu_rewrites_all_flags(uint8_t alu) {
   }
 }
 
+/* An instruction that moves data and nothing else: no flag read or write,
+   no fault of its own besides its memory access (jit_flag_liveness.h). */
+static int moves_only(const X86pInsn *insn) {
+  switch (insn->op) {
+  case kX86pInsnMov:
+  case kX86pInsnMovzx:
+  case kX86pInsnMovsx:
+  case kX86pInsnXchg:
+  case kX86pInsnPush:
+  case kX86pInsnPop:
+    return 1;
+  case kX86pInsnSimd:
+    return insn->simd != (uint8_t)kX86pSimdEmms && !x86p_simd_writes_flags((X86pSimdOp)insn->simd);
+  default:
+    return 0;
+  }
+}
+
 int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
   int step;
-  for (step = 0; step < 8; step++) {
+  const int steps = scan->memory_unobserved ? 16 : 8;
+  for (step = 0; step < steps; step++) {
     uint8_t bytes[X86P_MAX_INSN_LEN];
     uint32_t avail = 0;
     uint32_t i;
@@ -59,22 +79,27 @@ int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
       return 0;
     }
 
+    if (scan->memory_unobserved && moves_only(&insn)) {
+      pc += insn.length;
+      continue;
+    }
     if (insn.op == (uint8_t)kX86pInsnAlu) {
-      const int registers_only = insn.operand[0].kind != kX86pOperandMem && insn.operand[1].kind != kX86pOperandMem;
+      const int registers_only = scan->memory_unobserved ||
+                                 (insn.operand[0].kind != kX86pOperandMem && insn.operand[1].kind != kX86pOperandMem);
       if (alu_rewrites_all_flags(insn.alu) && registers_only) {
         return 1;
       }
-      if (x86p_alu_is_shift(insn.alu) && insn.operand[0].kind != kX86pOperandMem &&
+      if (x86p_alu_is_shift(insn.alu) && (scan->memory_unobserved || insn.operand[0].kind != kX86pOperandMem) &&
           insn.operand[1].kind == kX86pOperandImm && (insn.operand[1].imm & 0x1Fu) != 0u) {
         return 1; /* a nonzero constant count rewrites the whole tuple */
       }
       return 0; /* CL shift / rotate / ADC / SBB / memory ALU: may keep, read CF, or fault */
     }
     if (insn.op == (uint8_t)kX86pInsnAluUnary) {
-      if (insn.alu == (uint8_t)kX86pAluNeg && insn.operand[0].kind != kX86pOperandMem) {
+      if (insn.alu == (uint8_t)kX86pAluNeg && (scan->memory_unobserved || insn.operand[0].kind != kX86pOperandMem)) {
         return 1; /* NEG rewrites every flag */
       }
-      if (insn.alu == (uint8_t)kX86pAluNot && insn.operand[0].kind != kX86pOperandMem) {
+      if (insn.alu == (uint8_t)kX86pAluNot && (scan->memory_unobserved || insn.operand[0].kind != kX86pOperandMem)) {
         pc += insn.length; /* NOT writes no flags -- transparent */
         continue;
       }
