@@ -96,7 +96,7 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
   const uint8_t xx = (uint8_t)(0xC0u | (xd << 3) | xs);
   const uint8_t disp = (uint8_t)((r >> 32) & 0x70u);
   uint32_t k = *n;
-  switch ((r >> 40) % 38u) {
+  switch ((r >> 40) % 41u) {
   case 0: /* MOV r32, imm32 */
     p[k++] = (uint8_t)(0xB8u + d);
     put_u32(p + k, (uint32_t)(r >> 3));
@@ -281,6 +281,28 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
         10u);
     *n = k;
     return 3u;
+  case 37:
+  case 38: { /* SHL, SHR or SAR r32 by a constant, or by CL */
+    static const uint8_t kShift[3] = {4u, 5u, 7u};
+    const uint8_t modrm = (uint8_t)(0xC0u | (kShift[(r >> 48) % 3u] << 3) | d);
+    if ((r >> 50) & 3u) {
+      put(p, &k, (const uint8_t[]){0xC1u, modrm, imm}, 3u);
+    } else {
+      put(p, &k, (const uint8_t[]){0xD3u, modrm}, 2u);
+    }
+    break;
+  }
+  case 39: /* CMP or SUB r32, r32 ; CMOVcc r32, r32: a condition proven inline */
+    put(p,
+        &k,
+        (const uint8_t[]){(r >> 52) & 1u ? 0x39u : 0x29u,
+                          rr,
+                          0x0Fu,
+                          (uint8_t)(0x40u + ((r >> 48) & 15u)),
+                          (uint8_t)(0xC0u | (gpr(r >> 53) << 3) | gpr(r >> 56))},
+        5u);
+    *n = k;
+    return 2u;
   default:
     if ((r >> 48) & 1u) { /* FLD1 ; FSTP ST0 */
       put(p, &k, (const uint8_t[]){0xD9u, 0xE8u, 0xDDu, 0xD8u}, 4u);
@@ -508,6 +530,28 @@ static void test_flag_records_die_across_memory_moves(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/* A shift by a constant, and a CMOVcc or SETcc whose condition is proven
+   inline, call nothing and join nothing, so their writes defer too. */
+static void test_shifts_and_proven_conditions_defer(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  /* MOV EAX, 1 ; SHL EAX, 3 ; CMP EAX, ECX ; CMOVL EDX, EAX ; SETZ BL ; PFRCP */
+  static const uint8_t kProgram[] = {0xB8u, 0x01u, 0x00u, 0x00u, 0x00u, 0xC1u, 0xE0u, 0x03u, 0x39u, 0xC8u,
+                                     0x0Fu, 0x4Cu, 0xD0u, 0x0Fu, 0x94u, 0xC3u, 0x0Fu, 0x0Fu, 0xC0u, 0x96u};
+  memcpy(g_space + CODE_AT, kProgram, sizeof kProgram);
+  const X86pMem mem = whole_space(16u);
+  X86pJitBlock blk;
+  char reason[192] = {0};
+  CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+  CHECK(blk.insns == 5u);
+  CHECK(blk.deferred_writes == 3u); /* MOV, SHL and CMOVL; SETZ writes a byte */
+  CHECK(blk.write_back_retried == 0u);
+  jit_x64_harness_code_free(code, 65536);
+}
+
 int main(void) {
   const size_t span = (size_t)UINT32_MAX + 1u + GUARD;
   void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -526,6 +570,8 @@ int main(void) {
   test_fault_delivering_mappings_store_every_write();
   printf("test_flag_records_die_across_memory_moves\n");
   test_flag_records_die_across_memory_moves();
+  printf("test_shifts_and_proven_conditions_defer\n");
+  test_shifts_and_proven_conditions_defer();
   munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

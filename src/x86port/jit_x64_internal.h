@@ -104,9 +104,10 @@
  * WHAT DEFERS (insn_defers_writes): only instructions whose lowering calls
  * nothing, binds no jump and reads no register from X86pCpu directly: MOV,
  * MOVZX, MOVSX, LEA, XCHG, PUSH and POP, NOP, CDQ, CWDE, BSWAP, the inline
- * ALU forms, INC, DEC, NEG and NOT where the carry-in is inline, and the
- * SIMD forms emit_simd_bits lowers but EMMS. Any other instruction is an
- * observation point: gpr_write_back runs before it, so it and anything it
+ * ALU forms, a shift by a constant, INC, DEC, NEG and NOT where the carry-in
+ * is inline, SETcc and CMOVcc where the condition is read inline off a
+ * proven flag kind, and the SIMD forms emit_simd_bits lowers but EMMS. Any
+ * other instruction is an observation point: gpr_write_back runs before it, so it and anything it
  * calls find X86pCpu exact. The block end writes back before its exit; a
  * branch is an observation point itself. A lowering that reads a register's
  * X86pCpu slot (MOVD, MOVQ, the scalar conversions, a MOVSS, MOVLPS or MOVHPS

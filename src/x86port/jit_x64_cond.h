@@ -14,6 +14,10 @@
    the epilogue at `target` or `fallthrough`. */
 void x86p_x64_emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, int last_kind, int last_w);
 
+/* Whether emit_condition_value lowers `cond` inline with the recorded kind
+   proven, so with no guard, no join and no call. */
+int x86p_x64_cond_is_proven(const BlockCtx *c, uint8_t cond, int last_kind, int last_w);
+
 /* SETcc: the condition as 0 or 1 into the instruction's byte destination,
    without touching guest flags. */
 void x86p_x64_emit_setcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w);

@@ -846,7 +846,7 @@ static X86pJitStatus translate(const X86pMem *mem,
 
     /* Anything but a deferring instruction is an observation point, and so
        is a mirror flush, which calls. */
-    ctx.lazy_insn = ctx.lazy && insn_defers_writes(&insn, last_kind);
+    ctx.lazy_insn = ctx.lazy && insn_defers_writes(&ctx, &insn, last_kind, last_w);
     if (!ctx.lazy_insn || (!keeps_x87_mirror(&insn) && ctx.x87_depth)) {
       gpr_write_back(&ctx);
       insn_start = e.len;

@@ -107,10 +107,11 @@ size_t gpr_write_back_bytes(void);
    store it first if its slot holds a newer value. */
 void xmm_sync(BlockCtx *c, int reg);
 
-/* Whether `insn`, after a flag writer of `last_kind` (or -1), may leave its
-   register writes dirty: its lowering calls nothing, binds no jump and reads
-   no register from X86pCpu without the cache (DEFERRED WRITE-BACK). */
-int insn_defers_writes(const X86pInsn *insn, int last_kind);
+/* Whether `insn`, after a flag writer of `last_kind` at width `last_w` (or
+   -1), may leave its register writes dirty: its lowering calls nothing, binds
+   no jump and reads no register from X86pCpu without the cache (DEFERRED
+   WRITE-BACK). */
+int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w);
 
 /* A position a later jump returns to: nothing is known there, of either file. */
 void gpr_forget(BlockCtx *c);

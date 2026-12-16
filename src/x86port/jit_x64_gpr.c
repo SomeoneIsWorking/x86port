@@ -1,6 +1,8 @@
 /* jit_x64_gpr.c -- see jit_x64_gpr.h. */
 #include "jit_x64_gpr.h"
 
+#include "jit_x64_cond.h"
+
 #include "alu.h"
 #include "cpu.h"
 #include "emit_x64.h"
@@ -269,7 +271,7 @@ void gpr_write_back(BlockCtx *c) {
   }
 }
 
-int insn_defers_writes(const X86pInsn *insn, int last_kind) {
+int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w) {
   X86pHostAlu host;
   X86pFlagKind kind;
   int writes_dest;
@@ -287,7 +289,15 @@ int insn_defers_writes(const X86pInsn *insn, int last_kind) {
   case kX86pInsnBswap:
     return 1;
   case kX86pInsnAlu:
-    return inline_alu_shape(insn->alu, &host, &kind, &writes_dest);
+    /* A shift by a constant is inline with no branch; by CL it joins a
+       zero-count path after its write. */
+    return inline_alu_shape(insn->alu, &host, &kind, &writes_dest) ||
+           (x86p_alu_is_shift(insn->alu) && insn->operand[1].kind == kX86pOperandImm);
+  case kX86pInsnSetcc:
+  case kX86pInsnCmovcc:
+    /* Only a condition read inline off a proven kind: a guard joins and a
+       helper calls. */
+    return x86p_x64_cond_is_proven(c, insn->cond, last_kind, last_w);
   case kX86pInsnAluUnary:
     /* INC and DEC compute the carry-in, which calls after an unknown or
        shift predecessor. */

@@ -225,6 +225,14 @@ static CondPlace emit_condition_value(BlockCtx *c, uint8_t cond, int last_kind, 
   return kCondInRax;
 }
 
+int x86p_x64_cond_is_proven(const BlockCtx *c, uint8_t cond, int last_kind, int last_w) {
+  if (last_kind < 0 || (last_w != 1 && last_w != 2 && last_w != 4) || lowering_for(cond, last_kind) == kCondHelper) {
+    return 0;
+  }
+  return c->flag_word_known && c->flag_word == flag_kind_word((unsigned)last_kind, (unsigned)last_w) &&
+         c->flag_word_epoch == block_flow_epoch(c->e);
+}
+
 /* The guard's other side for a Jcc: a recorded kind the translator did not
    predict is a missed inline, answered by the authority, never fetched on
    the path every iteration runs. */
