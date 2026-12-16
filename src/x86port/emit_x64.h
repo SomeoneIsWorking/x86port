@@ -211,13 +211,27 @@ void x86p_emit_shift_r64_imm8(X86pEmit *e, X86pHostShift op, X86pHostReg dst, ui
 void x86p_emit_shift_r32_cl(X86pEmit *e, X86pHostShift op, X86pHostReg dst);
 
 /* The host XMM registers the backend uses, numbered as the encoding numbers
-   them. Every one is caller-saved under both host ABIs. */
-typedef enum X86pHostXmm { kX64Xmm0 = 0, kX64Xmm1 = 1 } X86pHostXmm;
+   them. XMM0 and XMM1 are scratch; XMM2 to XMM9 hold guest XMM registers
+   (jit_x64_gpr.h). All are caller-saved under System V; Win64 preserves XMM6
+   and up, so the cache uses only XMM2 to XMM5 there. */
+typedef enum X86pHostXmm {
+  kX64Xmm0 = 0,
+  kX64Xmm1 = 1,
+  kX64Xmm2 = 2,
+  kX64Xmm3 = 3,
+  kX64Xmm4 = 4,
+  kX64Xmm5 = 5,
+  kX64Xmm6 = 6,
+  kX64Xmm7 = 7,
+  kX64Xmm8 = 8,
+  kX64Xmm9 = 9
+} X86pHostXmm;
 
 /* The packed single-precision register forms, as their 0F-map opcode: the
-   arithmetic, the bitwise operations, and the two half moves. */
+   arithmetic, the bitwise operations, the two half moves and the register copy. */
 typedef enum X86pHostPacked {
   kX64Movhlps = 0x12,
+  kX64Movaps = 0x28, /* the whole register copied */
   kX64Movlhps = 0x16,
   kX64Andps = 0x54,
   kX64Andnps = 0x55,

@@ -32,6 +32,19 @@
  * instruction boundary and traps on a difference, and the block differentials
  * run under it.
  */
+/*
+ * THE XMM REGISTERS are cached the same way: write-through, a host XMM
+ * register per guest XMM register a block uses (XMM2 to XMM9 under System V,
+ * XMM2 to XMM5 under Win64, where XMM6 and up are the caller's), live only
+ * between a call or a bound jump and the next. A packed form then reads its
+ * operands from host registers and computes in place, and the only access to
+ * X86pCpu.xmm left is the store that keeps memory complete. Before it, every
+ * form loaded both operands from X86pCpu.xmm and stored the result: a sixth
+ * of the instructions Bink 2's decoder retired in translated code.
+ *
+ * The XMM slots are caller-saved, so the call that ends the live set is also
+ * what clobbers them.
+ */
 #ifndef X86PORT_JIT_X64_GPR_H
 #define X86PORT_JIT_X64_GPR_H
 
@@ -49,11 +62,28 @@ void gpr_load(BlockCtx *c, X86pHostReg dst, int reg, int w);
 void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w);
 void gpr_store_imm(BlockCtx *c, int reg, uint32_t imm, int w);
 
-/* A position a later jump returns to: nothing is known there. */
+/* The host register holding guest XMM register `reg`: its slot, loaded from
+   X86pCpu.xmm first unless live, or `scratch` loaded when no slot is free. A
+   caller that computes the register's new value in place there passes the
+   result to xmm_store. */
+X86pHostXmm xmm_load(BlockCtx *c, int reg, X86pHostXmm scratch);
+
+/* The register a load of guest XMM register `reg`'s whole new value goes
+   to: its slot, not loaded, or `scratch`. Pass the result to xmm_store. */
+X86pHostXmm xmm_target(BlockCtx *c, int reg, X86pHostXmm scratch);
+
+/* `value` is guest XMM register `reg`'s new value: stored to X86pCpu.xmm, and
+   kept in the slot (copied there when `value` is not the slot). */
+void xmm_store(BlockCtx *c, int reg, X86pHostXmm value);
+
+/* Guest XMM register `reg` was written in X86pCpu.xmm behind the cache. */
+void xmm_written(BlockCtx *c, int reg);
+
+/* A position a later jump returns to: nothing is known there, of either file. */
 void gpr_forget(BlockCtx *c);
 
 /* Between two guest instructions: in the checked build, trap unless every live
-   host register equals memory. Emits nothing otherwise. */
+   host register, general or XMM, equals memory. Emits nothing otherwise. */
 void gpr_check(BlockCtx *c);
 
 #endif /* X86PORT_JIT_X64_GPR_H */

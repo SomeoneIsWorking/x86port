@@ -327,17 +327,21 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   }
   if (move_is_emittable(insn)) {
     emit_move(c, insn, pc);
+    if (xmm(&insn->operand[0])) {
+      xmm_written(c, insn->operand[0].reg);
+    }
     return;
   }
   if (scalar_convert_is_emittable(insn)) {
     emit_scalar_convert(c, insn, pc);
+    if (insn->simd == kX86pSimdCvtsi2ss) {
+      xmm_written(c, insn->operand[0].reg);
+    }
     return;
   }
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   const int memory_dst = d->kind == kX86pOperandMem;
   const int memory_src = s->kind == kX86pOperandMem;
-  const int32_t dst = (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16;
-  const int32_t source = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16;
   if (memory_dst || memory_src) {
     emit_mem_prepare_w(c,
                        memory_dst ? d : s,
@@ -354,41 +358,52 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
    * were the hottest instructions in translated code. Every form here moves
    * bits without interpreting them, so the host instruction is the guest's.
    * A store to guest memory still reads the slot narrowly, which forwards.
+   *
+   * The operands come from the XMM cache (jit_x64_gpr.h): the source first,
+   * from guest memory into XMM1 or from its host register, then the
+   * destination, which the form computes in place and xmm_store writes
+   * through. A source load that faults leaves every cached register as it was.
    */
-  const X86pHostReg src_base = memory_src ? HOSTPTR_REG : CPU_REG;
-  const int32_t src_disp = memory_src ? 0 : source;
   IntForm f;
   if (int_is_emittable(insn) && int_form((X86pSimdOp)insn->simd, &f)) {
-    x86p_emit_movups_load(c->e, kX64Xmm0, CPU_REG, dst);
     if (s->kind == kX86pOperandImm) {
-      x86p_emit_sse_rr(c->e, f.prefix, f.shift_op, f.ext, kX64Xmm0, 1, (uint8_t)s->imm);
+      const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
+      x86p_emit_sse_rr(c->e, f.prefix, f.shift_op, f.ext, value, 1, (uint8_t)s->imm);
+      xmm_store(c, d->reg, value);
     } else {
       const int imm = shuffles((X86pSimdOp)insn->simd);
-      x86p_emit_movups_load(c->e, kX64Xmm1, src_base, src_disp);
-      x86p_emit_sse_rr(c->e, f.prefix, f.op, kX64Xmm0, kX64Xmm1, imm, imm ? (uint8_t)insn->operand[2].imm : 0u);
+      X86pHostXmm source = kX64Xmm1;
+      if (memory_src) {
+        x86p_emit_movups_load(c->e, kX64Xmm1, HOSTPTR_REG, 0);
+      } else {
+        source = xmm_load(c, s->reg, kX64Xmm1);
+      }
+      const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
+      x86p_emit_sse_rr(c->e, f.prefix, f.op, value, source, imm, imm ? (uint8_t)insn->operand[2].imm : 0u);
+      xmm_store(c, d->reg, value);
     }
-    x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
     return;
   }
   if (scalar_op((X86pSimdOp)insn->simd)) {
-    x86p_emit_movups_load(c->e, kX64Xmm0, CPU_REG, dst);
+    X86pHostXmm source = kX64Xmm1;
     if (memory_src) {
       x86p_emit_movss_load(c->e, kX64Xmm1, HOSTPTR_REG, 0); /* the four bytes the guest reads */
     } else {
-      x86p_emit_movups_load(c->e, kX64Xmm1, CPU_REG, source);
+      source = xmm_load(c, s->reg, kX64Xmm1);
     }
-    x86p_emit_sse_rr(c->e, 0xF3u, scalar_op((X86pSimdOp)insn->simd), kX64Xmm0, kX64Xmm1, 0, 0u);
-    x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
+    const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
+    x86p_emit_sse_rr(c->e, 0xF3u, scalar_op((X86pSimdOp)insn->simd), value, source, 0, 0u);
+    xmm_store(c, d->reg, value);
     return;
   }
   if (memory_dst) {
     if (insn->simd == kX86pSimdMovaps) {
-      x86p_emit_movups_load(c->e, kX64Xmm0, CPU_REG, source);
-      x86p_emit_movups_store(c->e, HOSTPTR_REG, 0, kX64Xmm0);
+      x86p_emit_movups_store(c->e, HOSTPTR_REG, 0, xmm_load(c, s->reg, kX64Xmm0));
       return;
     }
-    /* MOVSS m32, MOVLPS m64 and MOVHPS m64. */
-    const int32_t from = source + (insn->simd == kX86pSimdMovhps ? 8 : 0);
+    /* MOVSS m32, MOVLPS m64 and MOVHPS m64, from X86pCpu.xmm, which the cache
+       keeps complete. */
+    const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16 + (insn->simd == kX86pSimdMovhps ? 8 : 0);
     const int32_t words = insn->simd == kX86pSimdMovss ? 1 : 2;
     for (int32_t k = 0; k < words; k++) {
       x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from + 4 * k);
@@ -397,46 +412,59 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     return;
   }
   if (insn->simd == kX86pSimdMovaps) {
-    x86p_emit_movups_load(c->e, kX64Xmm0, src_base, src_disp);
-    x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
+    if (memory_src) {
+      const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
+      x86p_emit_movups_load(c->e, value, HOSTPTR_REG, 0);
+      xmm_store(c, d->reg, value);
+    } else {
+      xmm_store(c, d->reg, xmm_load(c, s->reg, kX64Xmm0));
+    }
     return;
   }
   if (insn->simd == kX86pSimdMovss && memory_src) {
-    x86p_emit_movss_load(c->e, kX64Xmm0, HOSTPTR_REG, 0); /* zeroes lanes 1-3 */
-    x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
+    const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
+    x86p_emit_movss_load(c->e, value, HOSTPTR_REG, 0); /* zeroes lanes 1-3 */
+    xmm_store(c, d->reg, value);
     return;
   }
-  x86p_emit_movups_load(c->e, kX64Xmm0, CPU_REG, dst);
   if (insn->simd == kX86pSimdMovlps || insn->simd == kX86pSimdMovhps) {
-    x86p_emit_half_load(c->e, insn->simd == kX86pSimdMovlps ? kX64Movlps : kX64Movhps, kX64Xmm0, HOSTPTR_REG, 0);
-  } else {
-    x86p_emit_movups_load(c->e, kX64Xmm1, src_base, src_disp);
-    /*
-     * The arithmetic forms are the host instruction itself. x86p_simd_addps
-     * and its siblings compute `a[i] op b[i]` on host binary32 in the host's
-     * default environment, which is exactly what these do; neither reads the
-     * guest MXCSR (simd_float.c states why that holds for every process this
-     * framework targets). Operand order is the guest's -- the destination
-     * first -- so when both lanes are NaN the result is the destination's, as
-     * on the hardware the guest was written for.
-     */
-    switch (insn->simd) {
-    case kX86pSimdMovss:
-      x86p_emit_movss_rr(c->e, kX64Xmm0, kX64Xmm1);
-      break;
-    case kX86pSimdShufps:
-      x86p_emit_shufps(c->e, kX64Xmm0, kX64Xmm1, (uint8_t)insn->operand[2].imm);
-      break;
-    default:
-      if (!packed_op((X86pSimdOp)insn->simd)) {
-        c->e->overflow = 1; /* a form the predicate never admits: refuse the block */
-        return;
-      }
-      x86p_emit_packed_ps(c->e, (X86pHostPacked)packed_op((X86pSimdOp)insn->simd), kX64Xmm0, kX64Xmm1);
-      break;
-    }
+    const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
+    x86p_emit_half_load(c->e, insn->simd == kX86pSimdMovlps ? kX64Movlps : kX64Movhps, value, HOSTPTR_REG, 0);
+    xmm_store(c, d->reg, value);
+    return;
   }
-  x86p_emit_movups_store(c->e, CPU_REG, dst, kX64Xmm0);
+  X86pHostXmm source = kX64Xmm1;
+  if (memory_src) {
+    x86p_emit_movups_load(c->e, kX64Xmm1, HOSTPTR_REG, 0);
+  } else {
+    source = xmm_load(c, s->reg, kX64Xmm1);
+  }
+  const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
+  /*
+   * The arithmetic forms are the host instruction itself. x86p_simd_addps
+   * and its siblings compute `a[i] op b[i]` on host binary32 in the host's
+   * default environment, which is exactly what these do; neither reads the
+   * guest MXCSR (simd_float.c states why that holds for every process this
+   * framework targets). Operand order is the guest's -- the destination
+   * first -- so when both lanes are NaN the result is the destination's, as
+   * on the hardware the guest was written for.
+   */
+  switch (insn->simd) {
+  case kX86pSimdMovss:
+    x86p_emit_movss_rr(c->e, value, source);
+    break;
+  case kX86pSimdShufps:
+    x86p_emit_shufps(c->e, value, source, (uint8_t)insn->operand[2].imm);
+    break;
+  default:
+    if (!packed_op((X86pSimdOp)insn->simd)) {
+      c->e->overflow = 1; /* a form the predicate never admits: refuse the block */
+      return;
+    }
+    x86p_emit_packed_ps(c->e, (X86pHostPacked)packed_op((X86pSimdOp)insn->simd), value, source);
+    break;
+  }
+  xmm_store(c, d->reg, value);
 }
 
 /*

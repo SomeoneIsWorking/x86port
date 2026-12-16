@@ -1840,6 +1840,142 @@ static void test_xmm_moves_match_the_interpreter(void) {
 }
 
 /*
+ * Blocks of SIMD forms over XMM0 to XMM3 against the interpreter, so a register
+ * a form leaves in the XMM cache (jit_x64_gpr.h) is read again by a later one:
+ * packed integer and float forms, register and memory moves, and the writers
+ * that go behind the cache -- MOVD, MOVQ and CVTSI2SS store X86pCpu.xmm
+ * themselves, and ADDPD runs in a helper -- between them. A cached register
+ * those leave live reads a stale value here.
+ */
+static uint32_t emit_cached_simd_form(uint8_t *p, uint64_t r) {
+  const unsigned reg = (unsigned)((r >> 8) & 3u);
+  const unsigned rm = (unsigned)((r >> 10) & 3u);
+  const uint8_t disp = (uint8_t)(((r >> 12) & 3u) * 16u);
+  const uint8_t imm = (uint8_t)(r >> 16);
+  const uint8_t direct = (uint8_t)(0xC0u | (reg << 3) | rm);
+  const uint8_t memory = (uint8_t)(0x43u | (reg << 3)); /* [EBX+disp8] */
+  static const uint8_t kPacked[][3] = {
+      {0x66u, 0x0Fu, 0xFDu}, /* PADDW */
+      {0x66u, 0x0Fu, 0x60u}, /* PUNPCKLBW */
+      {0x66u, 0x0Fu, 0xD5u}, /* PMULLW */
+      {0x66u, 0x0Fu, 0x6Fu}, /* MOVDQA xmm, xmm/m128 */
+      {0xF3u, 0x0Fu, 0x7Eu}, /* MOVQ xmm, xmm: behind the cache */
+      {0x66u, 0x0Fu, 0x58u}, /* ADDPD: a helper */
+      {0x00u, 0x0Fu, 0x58u}, /* ADDPS */
+      {0xF3u, 0x0Fu, 0x10u}, /* MOVSS */
+      {0xF3u, 0x0Fu, 0x59u}, /* MULSS */
+  };
+  uint32_t n = 0;
+  switch ((r >> 3) % 16u) {
+  case 0: /* PSRAW xmm, imm8 */
+    p[n++] = 0x66u;
+    p[n++] = 0x0Fu;
+    p[n++] = 0x71u;
+    p[n++] = (uint8_t)(0xE0u | rm);
+    p[n++] = (uint8_t)(imm & 15u);
+    return n;
+  case 1: /* PSHUFD xmm, xmm, imm8 */
+  case 2: /* SHUFPS xmm, xmm, imm8 */
+    if (((r >> 3) % 16u) == 1u) {
+      p[n++] = 0x66u;
+    }
+    p[n++] = 0x0Fu;
+    p[n++] = ((r >> 3) % 16u) == 1u ? 0x70u : 0xC6u;
+    p[n++] = direct;
+    p[n++] = imm;
+    return n;
+  case 3: /* MOVDQU m128, xmm */
+    p[n++] = 0xF3u;
+    p[n++] = 0x0Fu;
+    p[n++] = 0x7Fu;
+    p[n++] = memory;
+    p[n++] = disp;
+    return n;
+  case 4: /* MOVD xmm, ECX: behind the cache */
+  case 5: /* CVTSI2SS xmm, ECX: behind the cache */
+    p[n++] = ((r >> 3) % 16u) == 4u ? 0x66u : 0xF3u;
+    p[n++] = 0x0Fu;
+    p[n++] = ((r >> 3) % 16u) == 4u ? 0x6Eu : 0x2Au;
+    p[n++] = (uint8_t)(0xC1u | (reg << 3));
+    return n;
+  case 6: /* MOVHPS xmm, m64 */
+    p[n++] = 0x0Fu;
+    p[n++] = 0x16u;
+    p[n++] = memory;
+    p[n++] = disp;
+    return n;
+  default: {
+    const uint8_t *f = kPacked[((r >> 3) % 16u - 7u) % (sizeof kPacked / sizeof kPacked[0])];
+    const int from_memory = (int)((r >> 14) & 1u) && f[2] != 0x7Eu;
+    if (f[0] != 0u) {
+      p[n++] = f[0];
+    }
+    p[n++] = f[1];
+    p[n++] = f[2];
+    p[n++] = from_memory ? memory : direct;
+    if (from_memory) {
+      p[n++] = disp;
+    }
+    return n;
+  }
+  }
+}
+
+static void test_xmm_cache_matches_the_interpreter(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  uint64_t seed = 0xCAC4E5EEDull;
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  for (unsigned round = 0; round < 4000u; round++) {
+    X86pMem mem = jit_x64_harness_mem(g_guest);
+    X86pCpu ci;
+    X86pCpu cj;
+    X86pJitBlock blk;
+    char reason[192];
+    uint32_t len = 0;
+    const unsigned insns = 4u + round % 20u;
+    memset(g_guest, 0x90, GUEST_SIZE);
+    for (unsigned i = 0; i < insns; i++) {
+      seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+      len += emit_cached_simd_form(g_guest + len, seed);
+    }
+    /* PFRCP MM0, MM0 stops the block. */
+    g_guest[len] = 0x0Fu;
+    g_guest[len + 1u] = 0x0Fu;
+    g_guest[len + 2u] = 0xC0u;
+    g_guest[len + 3u] = 0x96u;
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    seed_cpu(&ci, seed);
+    for (unsigned k = 0; k < 64u; k++) {
+      seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+      g_guest[DATA_OFF + k] = (uint8_t)(seed >> 40);
+    }
+    cj = ci;
+    g_checks++;
+    if (jit_x64_harness_translate(&mem, GUEST_BASE, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+        blk.insns != insns) {
+      g_failed++;
+      printf("    FAIL round %u: %u of %u translated (%s)\n", round, blk.insns, insns, reason);
+      continue;
+    }
+    memcpy(g_before, g_guest, GUEST_SIZE);
+    const X86pStepStatus interp_st = run_interp(&ci, &mem, insns);
+    memcpy(g_after_interp, g_guest, GUEST_SIZE);
+    memcpy(g_guest, g_before, GUEST_SIZE);
+    const X86pJitExit jit_exit = x86p_jit_enter(&blk, &cj);
+    g_checks++;
+    if (!exit_agrees(jit_exit, interp_st, blk.stopper) || memcmp(g_after_interp, g_guest, GUEST_SIZE) != 0 ||
+        !same_state(&ci, &cj, "xmm cache")) {
+      g_failed++;
+      printf("    FAIL round %u: %u SIMD forms differ from the interpreter\n", round, insns);
+    }
+  }
+  jit_x64_harness_code_free(code, 65536);
+}
+
+/*
  * 32-bit ROL and ROR against the interpreter: by an immediate (including 0 and
  * 31) and by CL, on each register and a memory operand. Followed by an ADD,
  * which overwrites every flag, the rotate runs as the host rotate with no flag
@@ -2555,6 +2691,7 @@ int main(void) {
   RUN(test_jit_matches_interpreter_on_generated_programs);
   RUN(test_jit_matches_interpreter_one_instruction_at_a_time);
   RUN(test_xmm_moves_match_the_interpreter);
+  RUN(test_xmm_cache_matches_the_interpreter);
   RUN(test_rotates_match_the_interpreter);
   RUN(test_carry_alu_matches_the_interpreter);
   RUN(test_scalar_conversions_match_the_interpreter);

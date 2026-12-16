@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "emit_x64.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* The host registers the cache hands out, in order. Callee-saved under both
@@ -12,14 +13,30 @@
 #define GPR_CACHE_SLOTS 3u
 static const X86pHostReg kGprCacheReg[GPR_CACHE_SLOTS] = {kX64R12, kX64R13, kX64Rbp};
 
+/* The host XMM registers the XMM cache hands out, in order: caller-saved
+   under the host ABI (jit_x64_gpr.h, THE XMM REGISTERS). */
+#if defined(_WIN32)
+#define XMM_CACHE_SLOTS 4u
+static const X86pHostXmm kXmmCacheReg[XMM_CACHE_SLOTS] = {kX64Xmm2, kX64Xmm3, kX64Xmm4, kX64Xmm5};
+#else
+#define XMM_CACHE_SLOTS 8u
+static const X86pHostXmm kXmmCacheReg[XMM_CACHE_SLOTS] = {
+    kX64Xmm2, kX64Xmm3, kX64Xmm4, kX64Xmm5, kX64Xmm6, kX64Xmm7, kX64Xmm8, kX64Xmm9};
+#endif
+
 #define kCcE 0x4u
 
 static void refresh(BlockCtx *c) {
   const unsigned now = block_flow_epoch(c->e);
   if (c->gpr_epoch != now) {
     c->gpr_live = 0u;
+    c->xmm_live = 0u;
     c->gpr_epoch = now;
   }
+}
+
+static int32_t xmm_off(int reg) {
+  return (int32_t)offsetof(X86pCpu, xmm) + reg * 16;
 }
 
 /* The host register caching dword register `r`: 1 and *host when it has one,
@@ -98,9 +115,61 @@ void gpr_store_imm(BlockCtx *c, int reg, uint32_t imm, int w) {
   }
 }
 
+/* The host XMM register caching guest XMM register `r`, claiming a slot when
+   one is free: 1 and *host, or 0. */
+static int xmm_cache_reg(BlockCtx *c, int r, X86pHostXmm *host) {
+  if (!c->xmm_slot[r]) {
+    if (c->xmm_slots >= XMM_CACHE_SLOTS) {
+      return 0;
+    }
+    c->xmm_slot[r] = (uint8_t)++c->xmm_slots;
+  }
+  *host = kXmmCacheReg[c->xmm_slot[r] - 1u];
+  return 1;
+}
+
+X86pHostXmm xmm_load(BlockCtx *c, int reg, X86pHostXmm scratch) {
+  X86pHostXmm host;
+  refresh(c);
+  if (!xmm_cache_reg(c, reg, &host)) {
+    x86p_emit_movups_load(c->e, scratch, CPU_REG, xmm_off(reg));
+    return scratch;
+  }
+  if (!(c->xmm_live & (1u << reg))) {
+    x86p_emit_movups_load(c->e, host, CPU_REG, xmm_off(reg));
+    c->xmm_live |= 1u << reg;
+  }
+  return host;
+}
+
+X86pHostXmm xmm_target(BlockCtx *c, int reg, X86pHostXmm scratch) {
+  X86pHostXmm host;
+  refresh(c);
+  return xmm_cache_reg(c, reg, &host) ? host : scratch;
+}
+
+void xmm_store(BlockCtx *c, int reg, X86pHostXmm value) {
+  X86pHostXmm host;
+  refresh(c);
+  x86p_emit_movups_store(c->e, CPU_REG, xmm_off(reg), value);
+  if (!xmm_cache_reg(c, reg, &host)) {
+    return;
+  }
+  if (host != value) {
+    x86p_emit_packed_ps(c->e, kX64Movaps, host, value);
+  }
+  c->xmm_live |= 1u << reg;
+}
+
+void xmm_written(BlockCtx *c, int reg) {
+  refresh(c);
+  c->xmm_live &= ~(1u << reg);
+}
+
 void gpr_forget(BlockCtx *c) {
   refresh(c);
   c->gpr_live = 0u;
+  c->xmm_live = 0u;
 }
 
 void gpr_check(BlockCtx *c) {
@@ -115,6 +184,21 @@ void gpr_check(BlockCtx *c) {
       continue;
     }
     x86p_emit_alu_r32_mem(c->e, kX64Cmp, host, CPU_REG, reg_off(r));
+    agrees = x86p_emit_jcc_rel32(c->e, kCcE);
+    x86p_emit_byte(c->e, 0x0Fu); /* ud2 */
+    x86p_emit_byte(c->e, 0x0Bu);
+    x86p_emit_bind(c->e, agrees);
+  }
+  for (r = 0; r < 8; r++) {
+    X86pEmitSite agrees;
+    if (!(c->xmm_live & (1u << r))) {
+      continue;
+    }
+    /* pcmpeqb xmm0, [slot]; pmovmskb eax, xmm0; cmp eax, 0xFFFF: every byte equal. */
+    x86p_emit_movups_load(c->e, kX64Xmm0, CPU_REG, xmm_off(r));
+    x86p_emit_sse_rr(c->e, 0x66u, 0x74u, kX64Xmm0, kXmmCacheReg[c->xmm_slot[r] - 1u], 0, 0u);
+    x86p_emit_sse_rr(c->e, 0x66u, 0xD7u, kX64Rax, kX64Xmm0, 0, 0u);
+    x86p_emit_alu_r32_imm32(c->e, kX64Cmp, kX64Rax, 0xFFFFu);
     agrees = x86p_emit_jcc_rel32(c->e, kCcE);
     x86p_emit_byte(c->e, 0x0Fu); /* ud2 */
     x86p_emit_byte(c->e, 0x0Bu);

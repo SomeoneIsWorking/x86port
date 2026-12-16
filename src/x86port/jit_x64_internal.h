@@ -125,13 +125,17 @@ typedef struct BlockCtx {
   X86pEmitSite x87_write_backs[MAX_INSNS * 2 + 1];
   unsigned nx87_write_backs;
   /* The guest register cache (jit_x64_gpr.h): the cache slot + 1 each guest
-     register was given, or 0; how many slots are given out; the registers
+     general register was given, or 0; how many slots are given out; the registers
      whose host copy equals memory; and the emitter's calls + bound sites when
      that set was last known good. */
   uint8_t gpr_slot[8];
   unsigned gpr_slots;
   unsigned gpr_live;
   unsigned gpr_epoch;
+  /* The same for the guest XMM registers, in host XMM registers. */
+  uint8_t xmm_slot[8];
+  unsigned xmm_slots;
+  unsigned xmm_live;
   /* The kind word the block last stored to the flag record, and the flow
      epoch when it did; see THE PROOF in jit_x64_cond.c. */
   int flag_word_known;
