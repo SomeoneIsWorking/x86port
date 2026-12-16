@@ -67,6 +67,64 @@
  */
 #define MEMBASE_REG kX64R10
 /*
+ * DEFERRED WRITE-BACK. The guest register cache (jit_x64_gpr.h) is
+ * write-through: every register write also stores X86pCpu. In one kind of
+ * mapping that store is deferred: a dword GPR write or a whole XMM write
+ * stays in its cache register, marked dirty, and every dirty register is
+ * stored at the next OBSERVATION POINT, where something other than the
+ * block's own code can read X86pCpu.
+ *
+ * THE MAPPING KIND (plan_defers_writes): a span from guest 0 covering the
+ * whole space (lo 0, size UINT32_MAX) with a guard of at least 16 bytes
+ * above it (X86pMem.guard_above). There no access up to 16 bytes, the widest
+ * any form makes, has a bounds check, so no guest memory access leaves the
+ * block through the fault stub: an access outside the guest's pages is a
+ * host fault, and the host fault is not delivered to the guest. The
+ * consumer that sets guard_above accepts that (cpu.h). Any other mapping
+ * delivers its faults to the guest with exact state, and keeps every write
+ * stored where it is made.
+ *
+ * WHERE GUEST STATE IS OBSERVED. Audited against the one consumer that sets
+ * guard_above, win32-guest, and its title ports:
+ *   - Block exits: every exit, chained or not, the fault stubs, a leaf call.
+ *     The dispatcher, the services and the next block read X86pCpu there.
+ *   - Helper calls: a helper takes X86pCpu and may read any register.
+ *   - Delivered faults: the divide error and every bounds-checked access
+ *     (none in this mapping kind up to 16 bytes, by its definition).
+ *   - Thread suspension and inspection: none mid-block. One guest thread runs
+ *     at a time under the guest lock; the scheduler preempts only when a run
+ *     returns on its step budget, between blocks; SuspendThread changes a
+ *     count the target reads at its next budget return or service call, a
+ *     block exit; GetThreadContext and SetThreadContext are not implemented;
+ *     no APC is ever queued to a guest thread; and no process in the
+ *     framework installs a host fault handler that reads guest state.
+ * So nothing stops a thread inside a block, and the boundaries are block
+ * exits and helper calls.
+ *
+ * WHAT DEFERS (insn_defers_writes): only instructions whose lowering calls
+ * nothing, binds no jump and reads no register from X86pCpu directly: MOV,
+ * MOVZX, MOVSX, LEA, XCHG, PUSH and POP, NOP, CDQ, CWDE, BSWAP, the inline
+ * ALU forms, INC, DEC, NEG and NOT where the carry-in is inline, and the
+ * SIMD forms emit_simd_bits lowers but EMMS. Any other instruction is an
+ * observation point: gpr_write_back runs before it, so it and anything it
+ * calls find X86pCpu exact. The block end writes back before its exit; a
+ * branch is an observation point itself. A lowering that reads a register's
+ * X86pCpu slot (MOVD, MOVQ, the scalar conversions, a MOVSS, MOVLPS or MOVHPS
+ * store) first stores that one register (xmm_sync); a narrow GPR store first
+ * stores its whole register.
+ *
+ * THE FAIL-SAFE. Should a deferring instruction change the flow epoch (a
+ * call or a bound jump) or add a fault site while a register is dirty, the
+ * live sets would be dropped with the only copy. That is a defect in the
+ * list above, not in the guest program: the block is translated again with
+ * every write stored (BlockCtx.lazy_failed, X86pJitBlock.write_back_retried).
+ *
+ * The checked build (X86P_JIT_GPR_CHECK) compares every cached register
+ * with memory after each write-back, so a test that runs under it proves
+ * X86pCpu exact at every observation point, and compares the clean ones at
+ * every instruction boundary.
+ */
+/*
  * ADDR_TMP and CARRY_REG must be DIFFERENT registers, and that is a correctness
  * constraint rather than a preference. The carry-in bit is computed before the
  * address -- it reads the OLD flag state, which the operation is about to
@@ -167,6 +225,16 @@ typedef struct BlockCtx {
   uint8_t xmm_slot[8];
   unsigned xmm_slots;
   unsigned xmm_live;
+  /* Deferred write-back (DEFERRED WRITE-BACK above): whether the mapping
+     allows it, whether the instruction being emitted may defer, the guest
+     registers written only in their host registers, and whether a join or
+     call found one still dirty, which retranslates the block without it. */
+  int lazy;
+  int lazy_insn;
+  unsigned gpr_dirty;
+  unsigned xmm_dirty;
+  int lazy_failed;
+  unsigned deferred_writes; /* register writes left dirty, for X86pJitBlock */
   /* Whether MEMBASE_REG holds plan.host, and the flow epoch when it was
      loaded. */
   int membase_live;
@@ -397,6 +465,9 @@ void emit_loop(BlockCtx *c, const X86pInsn *insn, uint32_t target, uint32_t next
    block recorded, or -1; `flags_dead` skips the tuple a later instruction
    overwrites unread. */
 int inline_alu_shape(uint8_t alu, X86pHostAlu *host, X86pFlagKind *kind, int *writes_dest);
+/* Whether the carry-in after a flag writer of `last_kind` (or -1) is computed
+   inline, rather than by a call to x86p_flag_cf. */
+int carry_in_is_inline(int last_kind);
 /* A 32-bit ROL or ROR by an immediate or CL, emitted as the host rotate when its
    flags are dead (jit_flag_liveness.h); otherwise it goes to x86p_alu. */
 int rotate_is_inline(const X86pInsn *insn);
@@ -436,6 +507,12 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
 
 void emit_cpu_transfer(BlockCtx *c, uint8_t op);
 
+/* Whether the mapping kind lets register writes wait for an observation
+   point (DEFERRED WRITE-BACK above): a whole-space span with a guard of at
+   least 16 bytes, where no access is bounds-checked and a host fault is not
+   delivered to the guest (jit_x64_mem.c). */
+int plan_defers_writes(const MemPlan *plan);
+
 int simd_bits_is_emittable(const X86pInsn *insn);
 void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 int simd_call_is_emittable(const X86pInsn *insn);
@@ -445,6 +522,11 @@ int x87_register_is_emittable(const X86pInsn *insn);
 void emit_x87_register(BlockCtx *c, const X86pInsn *insn);
 
 void emit_mul32(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+/* DIV and IDIV r/m32 through the semantic owner; a divide error leaves the
+   block through its divide fault stub. */
+void emit_div32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int signed_divide);
+/* IMUL r, r/m[, imm] at 16 or 32 bits. */
+void emit_imul_to_register(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int flags_dead);
 
 int double_shift_is_emittable(const X86pInsn *insn);
 void emit_double_shift(BlockCtx *c, const X86pInsn *insn, uint32_t pc);

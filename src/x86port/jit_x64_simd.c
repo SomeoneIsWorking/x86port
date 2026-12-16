@@ -123,6 +123,9 @@ static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   if (d->kind == kX86pOperandMem || s->kind == kX86pOperandMem) {
     mem = emit_mem_operand_w(c, d->kind == kX86pOperandMem ? d : s, pc, quad ? 8 : 4);
   }
+  if (xmm(s)) {
+    xmm_sync(c, s->reg); /* read from X86pCpu.xmm below */
+  }
   if (!xmm(d)) {
     const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16;
     if (quad) {
@@ -183,6 +186,13 @@ static void emit_scalar_convert(BlockCtx *c, const X86pInsn *insn, uint32_t pc) 
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   if (s->kind == kX86pOperandMem) {
     emit_mem_prepare_w(c, s, pc, 4);
+  }
+  /* Both operands are read from X86pCpu.xmm, and CVTSI2SS merges into it. */
+  if (xmm(s)) {
+    xmm_sync(c, s->reg);
+  }
+  if (xmm(d)) {
+    xmm_sync(c, d->reg);
   }
   if (insn->simd == kX86pSimdCvtsi2ss) {
     const int32_t dst = (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16;
@@ -403,8 +413,9 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
       x86p_emit_movups_store_m(c->e, mem, xmm_load(c, s->reg, kX64Xmm0));
       return;
     }
-    /* MOVSS m32, MOVLPS m64 and MOVHPS m64, from X86pCpu.xmm, which the cache
-       keeps complete. */
+    /* MOVSS m32, MOVLPS m64 and MOVHPS m64, from X86pCpu.xmm, stored first if
+       the slot is newer. */
+    xmm_sync(c, s->reg);
     const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16 + (insn->simd == kX86pSimdMovhps ? 8 : 0);
     const int32_t words = insn->simd == kX86pSimdMovss ? 1 : 2;
     for (int32_t k = 0; k < words; k++) {

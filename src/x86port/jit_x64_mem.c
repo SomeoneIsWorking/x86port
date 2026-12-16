@@ -162,6 +162,11 @@ static int plan_is_guarded(const MemPlan *plan, int w) {
   return plan->lo == 0u && plan->size == UINT32_MAX && (uint32_t)w <= plan->guard_above;
 }
 
+int plan_defers_writes(const MemPlan *plan) {
+  /* Sixteen bytes: the widest access any lowering makes. */
+  return plan->lo == 0u && plan->size == UINT32_MAX && plan->guard_above >= 16u;
+}
+
 static X86pEmitSite emit_bounds_compare(X86pEmit *e, const MemPlan *plan, int w) {
   const X86pHostReg offset = plan_offset_reg(plan);
   if (offset == ADDR_TMP) {

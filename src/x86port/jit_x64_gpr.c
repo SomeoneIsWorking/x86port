@@ -1,8 +1,10 @@
 /* jit_x64_gpr.c -- see jit_x64_gpr.h. */
 #include "jit_x64_gpr.h"
 
+#include "alu.h"
 #include "cpu.h"
 #include "emit_x64.h"
+#include "simd.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -26,13 +28,30 @@ static const X86pHostXmm kXmmCacheReg[XMM_CACHE_SLOTS] = {
 
 #define kCcE 0x4u
 
+/* A new flow epoch forgets the live sets. A register still dirty then would
+   lose its only copy: the translator flushes before anything that changes the
+   epoch, so this is a defect, and the block is translated again without
+   deferred write-back (BlockCtx.lazy_failed). */
 static void refresh(BlockCtx *c) {
   const unsigned now = block_flow_epoch(c->e);
   if (c->gpr_epoch != now) {
+    if (c->gpr_dirty | c->xmm_dirty) {
+      c->lazy_failed = 1;
+      c->gpr_dirty = 0u;
+      c->xmm_dirty = 0u;
+    }
     c->gpr_live = 0u;
     c->xmm_live = 0u;
     c->gpr_epoch = now;
   }
+}
+
+static void gpr_write_back_reg(BlockCtx *c, int r);
+
+/* Whether this instruction's register writes may stay in their host
+   registers (jit_x64_internal.h, DEFERRED WRITE-BACK). */
+static int deferring(const BlockCtx *c) {
+  return c->lazy && c->lazy_insn;
 }
 
 static int32_t xmm_off(int reg) {
@@ -100,10 +119,22 @@ void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w) {
   const int r = dword_reg(reg, w, &shift);
   X86pHostReg host;
   refresh(c);
-  emit_store_w(c->e, CPU_REG, reg_off_w(reg, w), src, w);
-  if (!cache_reg(c, r, w == 4, &host)) {
+  const int cached = cache_reg(c, r, w == 4, &host);
+  if (cached && w == 4 && deferring(c)) {
+    x86p_emit_mov_r32_r32(c->e, host, src);
+    c->gpr_live |= 1u << r;
+    c->gpr_dirty |= 1u << r;
+    c->deferred_writes++;
     return;
   }
+  if (cached && w != 4) {
+    gpr_write_back_reg(c, r); /* the narrow store merges into the whole value */
+  }
+  emit_store_w(c->e, CPU_REG, reg_off_w(reg, w), src, w);
+  if (!cached) {
+    return;
+  }
+  c->gpr_dirty &= ~(1u << r);
   if (w == 4) {
     x86p_emit_mov_r32_r32(c->e, host, src);
     c->gpr_live |= 1u << r;
@@ -117,10 +148,22 @@ void gpr_store_imm(BlockCtx *c, int reg, uint32_t imm, int w) {
   const int r = dword_reg(reg, w, &shift);
   X86pHostReg host;
   refresh(c);
-  emit_store_imm_w(c->e, CPU_REG, reg_off_w(reg, w), imm, w);
-  if (!cache_reg(c, r, w == 4, &host)) {
+  const int cached = cache_reg(c, r, w == 4, &host);
+  if (cached && w == 4 && deferring(c)) {
+    x86p_emit_mov_r32_imm32(c->e, host, imm);
+    c->gpr_live |= 1u << r;
+    c->gpr_dirty |= 1u << r;
+    c->deferred_writes++;
     return;
   }
+  if (cached && w != 4) {
+    gpr_write_back_reg(c, r);
+  }
+  emit_store_imm_w(c->e, CPU_REG, reg_off_w(reg, w), imm, w);
+  if (!cached) {
+    return;
+  }
+  c->gpr_dirty &= ~(1u << r);
   if (w == 4) {
     x86p_emit_mov_r32_imm32(c->e, host, imm);
     c->gpr_live |= 1u << r;
@@ -165,23 +208,110 @@ X86pHostXmm xmm_target(BlockCtx *c, int reg, X86pHostXmm scratch) {
 void xmm_store(BlockCtx *c, int reg, X86pHostXmm value) {
   X86pHostXmm host;
   refresh(c);
-  x86p_emit_movups_store(c->e, CPU_REG, xmm_off(reg), value);
-  if (!xmm_cache_reg(c, reg, &host)) {
+  const int cached = xmm_cache_reg(c, reg, &host);
+  if (!cached || !deferring(c)) {
+    x86p_emit_movups_store(c->e, CPU_REG, xmm_off(reg), value);
+  }
+  if (!cached) {
     return;
   }
   if (host != value) {
     x86p_emit_packed_ps(c->e, kX64Movaps, host, value);
   }
   c->xmm_live |= 1u << reg;
+  if (deferring(c)) {
+    c->xmm_dirty |= 1u << reg;
+    c->deferred_writes++;
+  } else {
+    c->xmm_dirty &= ~(1u << reg);
+  }
 }
 
 void xmm_written(BlockCtx *c, int reg) {
   refresh(c);
   c->xmm_live &= ~(1u << reg);
+  c->xmm_dirty &= ~(1u << reg);
+}
+
+void xmm_sync(BlockCtx *c, int reg) {
+  refresh(c);
+  if (c->xmm_dirty & (1u << reg)) {
+    x86p_emit_movups_store(c->e, CPU_REG, xmm_off(reg), kXmmCacheReg[c->xmm_slot[reg] - 1u]);
+    c->xmm_dirty &= ~(1u << reg);
+  }
+}
+
+static void gpr_write_back_reg(BlockCtx *c, int r) {
+  X86pHostReg host;
+  if (!(c->gpr_dirty & (1u << r)) || !cache_reg(c, r, 0, &host)) {
+    return;
+  }
+  x86p_emit_store32(c->e, CPU_REG, reg_off(r), host);
+  c->gpr_dirty &= ~(1u << r);
+}
+
+void gpr_write_back(BlockCtx *c) {
+  const unsigned had = c->gpr_dirty | c->xmm_dirty;
+  const size_t start = c->e->len;
+  refresh(c);
+  for (int r = 0; r < 8; r++) {
+    gpr_write_back_reg(c, r);
+    if (c->xmm_dirty & (1u << r)) {
+      x86p_emit_movups_store(c->e, CPU_REG, xmm_off(r), kXmmCacheReg[c->xmm_slot[r] - 1u]);
+    }
+  }
+  c->xmm_dirty = 0u;
+  if (had) {
+    gpr_check(c); /* the checked build: memory is exact here */
+  }
+  if (c->e->len - start > gpr_write_back_bytes()) {
+    c->e->overflow = 1; /* past what the translator reserved: refuse the block */
+  }
+}
+
+int insn_defers_writes(const X86pInsn *insn, int last_kind) {
+  X86pHostAlu host;
+  X86pFlagKind kind;
+  int writes_dest;
+  switch (insn->op) {
+  case kX86pInsnMov:
+  case kX86pInsnMovzx:
+  case kX86pInsnMovsx:
+  case kX86pInsnLea:
+  case kX86pInsnXchg:
+  case kX86pInsnPush:
+  case kX86pInsnPop:
+  case kX86pInsnNop:
+  case kX86pInsnCdq:
+  case kX86pInsnCwde:
+  case kX86pInsnBswap:
+    return 1;
+  case kX86pInsnAlu:
+    return inline_alu_shape(insn->alu, &host, &kind, &writes_dest);
+  case kX86pInsnAluUnary:
+    /* INC and DEC compute the carry-in, which calls after an unknown or
+       shift predecessor. */
+    return insn->alu == (uint8_t)kX86pAluNeg || insn->alu == (uint8_t)kX86pAluNot || carry_in_is_inline(last_kind);
+  case kX86pInsnSimd:
+    return simd_bits_is_emittable(insn) && insn->simd != (uint8_t)kX86pSimdEmms;
+  default:
+    return 0;
+  }
+}
+
+size_t gpr_write_back_bytes(void) {
+  /* Three dword stores and eight sixteen-byte ones, and the checked build's
+     comparison of every cached register after them. */
+  return X86P_JIT_GPR_CHECK ? 512u : 96u;
 }
 
 void gpr_forget(BlockCtx *c) {
   refresh(c);
+  if (c->gpr_dirty | c->xmm_dirty) {
+    c->lazy_failed = 1; /* a join with registers not yet written back */
+    c->gpr_dirty = 0u;
+    c->xmm_dirty = 0u;
+  }
   c->gpr_live = 0u;
   c->xmm_live = 0u;
   c->membase_live = 0; /* MEMBASE_REG too (jit_x64_internal.h) */
@@ -196,8 +326,8 @@ void gpr_check(BlockCtx *c) {
   for (r = 0; r < 8; r++) {
     X86pHostReg host;
     X86pEmitSite agrees;
-    if (!(c->gpr_live & (1u << r)) || !cache_reg(c, r, 0, &host)) {
-      continue;
+    if (!(c->gpr_live & ~c->gpr_dirty & (1u << r)) || !cache_reg(c, r, 0, &host)) {
+      continue; /* a dirty register is newer than memory, by design */
     }
     x86p_emit_alu_r32_mem(c->e, kX64Cmp, host, CPU_REG, reg_off(r));
     agrees = x86p_emit_jcc_rel32(c->e, kCcE);
@@ -207,7 +337,7 @@ void gpr_check(BlockCtx *c) {
   }
   for (r = 0; r < 8; r++) {
     X86pEmitSite agrees;
-    if (!(c->xmm_live & (1u << r))) {
+    if (!(c->xmm_live & ~c->xmm_dirty & (1u << r))) {
       continue;
     }
     /* pcmpeqb xmm0, [slot]; pmovmskb eax, xmm0; cmp eax, 0xFFFF: every byte equal. */

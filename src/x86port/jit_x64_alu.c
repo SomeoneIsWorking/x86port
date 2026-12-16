@@ -78,6 +78,21 @@ int inline_alu_shape(uint8_t alu, X86pHostAlu *host, X86pFlagKind *kind, int *wr
   }
 }
 
+int carry_in_is_inline(int last_kind) {
+  switch (last_kind) {
+  case kX86pFlagsNone:
+  case kX86pFlagsLogic:
+  case kX86pFlagsAdd:
+  case kX86pFlagsExplicit:
+  case kX86pFlagsInc:
+  case kX86pFlagsDec:
+  case kX86pFlagsSub:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 /*
  * Store `carry_in`: the CF the flag state held BEFORE this operation overwrites
  * it. x86p_flags_set records it because INC and DEC preserve CF, and guest code
@@ -714,6 +729,88 @@ void emit_cpu_transfer(BlockCtx *c, uint8_t op) {
   }
   x86p_emit_mov_r64_r64(c->e, X86P_JIT_HOST_ARG0, CPU_REG);
   x86p_emit_mov_r64_imm64(c->e, kX64Rax, (uint64_t)(uintptr_t)fn);
+  x86p_emit_call_r64(c->e, kX64Rax);
+}
+
+/* This helper owns only one already-decoded operation's value semantics. It
+   cannot fetch, decode, dispatch, or fall back to the test-only interpreter. */
+static int jit_div32(X86pCpu *cpu, uint32_t divisor, uint32_t signed_divide) {
+  uint32_t quotient = 0u;
+  uint32_t remainder = 0u;
+
+  int ok = signed_divide
+               ? x86p_alu_idiv(cpu->reg[kX86pEdx], cpu->reg[kX86pEax], divisor, 4, &quotient, &remainder, &cpu->flags)
+               : x86p_alu_div(cpu->reg[kX86pEdx], cpu->reg[kX86pEax], divisor, 4, &quotient, &remainder, &cpu->flags);
+  if (!ok) {
+    return 0;
+  }
+  cpu->reg[kX86pEax] = quotient;
+  cpu->reg[kX86pEdx] = remainder;
+  return 1;
+}
+
+void emit_div32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int signed_divide) {
+  const X86pOperand *divisor = &insn->operand[0];
+  X86pEmitSite failed;
+
+  if (divisor->kind == kX86pOperandMem) {
+    x86p_emit_load32_m(c->e, X86P_JIT_HOST_ARG1, emit_mem_operand_w(c, divisor, insn_eip, 4));
+  } else {
+    gpr_load(c, X86P_JIT_HOST_ARG1, divisor->reg, 4);
+  }
+  x86p_emit_mov_r64_r64(c->e, X86P_JIT_HOST_ARG0, CPU_REG);
+  x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG2, (uint32_t)signed_divide);
+  x86p_emit_mov_r64_imm64(c->e, kX64Rax, (uint64_t)(uintptr_t)&jit_div32);
+  x86p_emit_call_r64(c->e, kX64Rax);
+  x86p_emit_test_r32_r32(c->e, kX64Rax, kX64Rax);
+  x86p_emit_mov_r32_imm32(c->e, FAULTPC_REG, insn_eip);
+  c->membase_live = 0; /* FAULTPC_REG is MEMBASE_REG */
+  failed = x86p_emit_jcc_rel32(c->e, (unsigned)kX86pCondZ);
+  note_divide_fault(c, failed);
+}
+
+/* IMUL r, r/m[, imm] at 16 or 32 bits. The r/m operand is read before the
+   register one because preparing a memory operand uses the scratch registers
+   a register load would otherwise have filled. */
+void emit_imul_to_register(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int flags_dead) {
+  const X86pOperand *destination = &insn->operand[0];
+  const X86pOperand *source = &insn->operand[1];
+  const int width = destination->size;
+  const X86pHostReg source_arg = insn->operands == 2 ? X86P_JIT_HOST_ARG2 : X86P_JIT_HOST_ARG1;
+
+  /* With its flags dead the product is one host IMUL, as on arm64: the
+     destination keeps only the low half, the same for either signedness and
+     however the operands were widened, and only CF/OF need the helper. */
+  if (flags_dead) {
+    if (source->kind == kX86pOperandMem) {
+      emit_load_w_m(c->e, kX64Rax, emit_mem_operand_w(c, source, insn_eip, width), width);
+    } else {
+      gpr_load(c, kX64Rax, source->reg, width);
+    }
+    if (insn->operands == 2) {
+      gpr_load(c, kX64Rdx, destination->reg, width);
+    } else {
+      x86p_emit_mov_r32_imm32(c->e, kX64Rdx, insn->operand[2].imm);
+    }
+    x86p_emit_imul_r64_r64(c->e, kX64Rax, kX64Rdx);
+    gpr_store(c, destination->reg, kX64Rax, width);
+    return;
+  }
+
+  if (source->kind == kX86pOperandMem) {
+    emit_load_w_m(c->e, source_arg, emit_mem_operand_w(c, source, insn_eip, width), width);
+  } else {
+    gpr_load(c, source_arg, source->reg, width);
+  }
+  if (insn->operands == 2) {
+    gpr_load(c, X86P_JIT_HOST_ARG1, destination->reg, width);
+  } else {
+    x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG2, insn->operand[2].imm);
+  }
+  x86p_emit_mov_r64_r64(c->e, X86P_JIT_HOST_ARG0, CPU_REG);
+  x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG3, (uint32_t)destination->reg);
+  x86p_jit_abi_emit_arg32_imm(c->e, X86P_JIT_HOST_ABI, 4u, (uint32_t)width);
+  x86p_emit_mov_r64_imm64(c->e, kX64Rax, (uint64_t)(uintptr_t)&x86p_imul_to_register);
   x86p_emit_call_r64(c->e, kX64Rax);
 }
 

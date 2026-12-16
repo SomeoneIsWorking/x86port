@@ -1,0 +1,467 @@
+/*
+ * test_jit_x64_deferred -- deferred register write-back against the
+ * interpreter (jit_x64_internal.h, DEFERRED WRITE-BACK).
+ *
+ * In a guarded whole-space mapping a block leaves guest register writes in
+ * its cache registers and stores them at the next observation point. Every
+ * program here mixes the instructions that defer (register moves and
+ * arithmetic, PUSH and POP, packed and scalar SSE) with the ones that must
+ * find X86pCpu exact: helpers that read guest registers from it (PUSHAD,
+ * CPUID, DIV, a string move, RCL, an SSE helper, IMUL, an x87 form), the
+ * lowerings that read one register's slot directly (MOVD, MOVQ, the scalar
+ * conversions and compares, the narrow SSE stores), narrow GPR writes into a
+ * dirty register, and the block's end through an unsupported instruction, a
+ * JMP and a Jcc. Both engines run from the same state; registers, flags, XMM
+ * registers and memory are compared. Under X86P_JIT_GPR_CHECK the block also
+ * traps wherever memory disagrees with a cache register after a write-back.
+ *
+ * Two mappings must not defer at all: a whole-space span without a guard,
+ * and a bounded span, whose faults reach the guest with exact state.
+ */
+#include "cpu.h"
+#include "exec.h"
+#include "jit_x64.h"
+#include "jit_x64_harness.h"
+
+#include <stdio.h>
+#include <string.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+
+static int g_checks;
+static int g_failed;
+
+#define CHECK(cond)                                                                                                    \
+  do {                                                                                                                 \
+    g_checks++;                                                                                                        \
+    if (!(cond)) {                                                                                                     \
+      g_failed++;                                                                                                      \
+      printf("    FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                                       \
+    }                                                                                                                  \
+  } while (0)
+
+#if !defined(_WIN32)
+
+#define LOW_BYTES 0x10000u
+#define CODE_AT 0xE000u
+#define STACK_AT 0xD000u
+#define EBP_AT 0x8000u /* MOV and SSE memory operands: [EBP + 0..0x7F] */
+#define STRING_AT 0x9000u
+#define GUARD 0x10000u
+#define MAX_PROGRAM_INSNS 56u
+
+static uint8_t *g_space;
+static uint8_t g_before[LOW_BYTES];
+static uint8_t g_interp[LOW_BYTES];
+
+static uint64_t next(uint64_t *s) {
+  *s = *s * 6364136223846793005ull + 1442695040888963407ull;
+  return *s >> 16;
+}
+
+static void put_u32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+/* The registers a program writes: every one but ESP and EBP. */
+static unsigned gpr(uint64_t r) {
+  static const unsigned kWritable[6] = {0u, 1u, 2u, 3u, 6u, 7u};
+  return kWritable[r % 6u];
+}
+
+static void put(uint8_t *p, uint32_t *n, const uint8_t *bytes, uint32_t count) {
+  memcpy(p + *n, bytes, count);
+  *n += count;
+}
+
+/* One instruction or short group at p + *n; returns its instruction count. */
+static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
+  static const uint8_t kAlu[] = {0x01u, 0x29u, 0x31u, 0x21u, 0x09u, 0x39u, 0x85u};
+  static const uint8_t kPacked[] = {0x58u, 0x59u, 0x5Cu, 0x57u, 0x54u, 0x56u};
+  static const uint8_t kInteger[] = {0xFEu, 0xEFu, 0xFAu};
+  static const uint8_t kScalar[] = {0x10u, 0x58u, 0x59u};
+  static const uint8_t kNarrowStore[][2] = {{0xF3u, 0x11u}, {0x00u, 0x13u}, {0x00u, 0x17u}};
+  const unsigned d = gpr(r >> 8), s = gpr(r >> 12);
+  const unsigned xd = (unsigned)(r >> 16) & 7u, xs = (unsigned)(r >> 19) & 7u;
+  const uint8_t imm = (uint8_t)(r >> 24);
+  const uint8_t rr = (uint8_t)(0xC0u | (s << 3) | d);
+  const uint8_t xx = (uint8_t)(0xC0u | (xd << 3) | xs);
+  const uint8_t disp = (uint8_t)((r >> 32) & 0x70u);
+  uint32_t k = *n;
+  switch ((r >> 40) % 36u) {
+  case 0: /* MOV r32, imm32 */
+    p[k++] = (uint8_t)(0xB8u + d);
+    put_u32(p + k, (uint32_t)(r >> 3));
+    k += 4u;
+    break;
+  case 1: /* MOV r32, r32 */
+    p[k++] = 0x89u;
+    p[k++] = rr;
+    break;
+  case 2:
+  case 3: /* ADD, SUB, XOR, AND, OR, CMP, TEST r32, r32 */
+    p[k++] = kAlu[(r >> 48) % sizeof kAlu];
+    p[k++] = rr;
+    break;
+  case 4: /* LEA d, [s + s2*4 + disp8] */
+    p[k++] = 0x8Du;
+    p[k++] = (uint8_t)(0x44u | (d << 3));
+    p[k++] = (uint8_t)((2u << 6) | (gpr(r >> 50) << 3) | s);
+    p[k++] = imm;
+    break;
+  case 5: /* INC or DEC r32 */
+    p[k++] = (uint8_t)(((r >> 48) & 1u ? 0x40u : 0x48u) + d);
+    break;
+  case 6: /* NEG or NOT r32 */
+    p[k++] = 0xF7u;
+    p[k++] = (uint8_t)(0xC0u | (((r >> 48) & 1u ? 3u : 2u) << 3) | d);
+    break;
+  case 7: /* XCHG r32, r32 */
+    p[k++] = 0x87u;
+    p[k++] = rr;
+    break;
+  case 8: /* PUSH s ; POP d */
+    p[k++] = (uint8_t)(0x50u + s);
+    p[k++] = (uint8_t)(0x58u + d);
+    *n = k;
+    return 2u;
+  case 9: /* BSWAP, or MOVZX r32, r8 */
+    p[k++] = 0x0Fu;
+    if ((r >> 48) & 1u) {
+      p[k++] = (uint8_t)(0xC8u + d);
+    } else {
+      p[k++] = 0xB6u;
+      p[k++] = (uint8_t)(0xC0u | (d << 3) | ((r >> 50) & 7u));
+    }
+    break;
+  case 10: /* MOV [EBP + disp8], r32 or MOV r32, [EBP + disp8] */
+    p[k++] = (r >> 48) & 1u ? 0x89u : 0x8Bu;
+    p[k++] = (uint8_t)(0x45u | (d << 3));
+    p[k++] = disp;
+    break;
+  case 11: /* MOV r8, imm8: a narrow write into a register a dword write left dirty */
+    p[k++] = (uint8_t)(0xB0u + ((r >> 48) & 7u));
+    p[k++] = imm;
+    break;
+  case 12: /* MOV r8, r8 or ADD r8, r8 */
+    p[k++] = (r >> 51) & 1u ? 0x88u : 0x00u;
+    p[k++] = (uint8_t)(0xC0u | (((r >> 48) & 7u) << 3) | ((r >> 52) & 7u));
+    break;
+  case 13: /* MOV r16, imm16 */
+    p[k++] = 0x66u;
+    p[k++] = (uint8_t)(0xB8u + d);
+    p[k++] = imm;
+    p[k++] = (uint8_t)(r >> 3);
+    break;
+  case 14: /* MOVAPS x, x */
+    put(p, &k, (const uint8_t[]){0x0Fu, 0x28u, xx}, 3u);
+    break;
+  case 15:
+  case 16: /* ADDPS, MULPS, SUBPS, XORPS, ANDPS, ORPS x, x */
+    put(p, &k, (const uint8_t[]){0x0Fu, kPacked[(r >> 48) % sizeof kPacked], xx}, 3u);
+    break;
+  case 17: /* PADDD, PXOR, PSUBD x, x */
+    put(p, &k, (const uint8_t[]){0x66u, 0x0Fu, kInteger[(r >> 48) % sizeof kInteger], xx}, 4u);
+    break;
+  case 18: /* SHUFPS or PSHUFD x, x, imm8 */
+    if ((r >> 48) & 1u) {
+      put(p, &k, (const uint8_t[]){0x0Fu, 0xC6u, xx, imm}, 4u);
+    } else {
+      put(p, &k, (const uint8_t[]){0x66u, 0x0Fu, 0x70u, xx, imm}, 5u);
+    }
+    break;
+  case 19: /* MOVSS, ADDSS, MULSS x, x */
+    put(p, &k, (const uint8_t[]){0xF3u, 0x0Fu, kScalar[(r >> 48) % sizeof kScalar], xx}, 4u);
+    break;
+  case 20: /* MOVHLPS or MOVLHPS x, x; PSLLD x, imm8 */
+    if ((r >> 48) & 1u) {
+      put(p, &k, (const uint8_t[]){0x0Fu, (r >> 49) & 1u ? 0x12u : 0x16u, xx}, 3u);
+    } else {
+      put(p, &k, (const uint8_t[]){0x66u, 0x0Fu, 0x72u, (uint8_t)(0xF0u | xd), (uint8_t)(imm & 31u)}, 5u);
+    }
+    break;
+  case 21: /* MOVAPS x, [EBP + disp8] or MOVAPS [EBP + disp8], x */
+    put(p, &k, (const uint8_t[]){0x0Fu, (r >> 48) & 1u ? 0x28u : 0x29u, (uint8_t)(0x45u | (xd << 3)), disp}, 4u);
+    break;
+  case 22: /* MOVD r32, x or MOVD x, r32: a slot read directly */
+    put(p, &k, (const uint8_t[]){0x66u, 0x0Fu, (r >> 48) & 1u ? 0x7Eu : 0x6Eu, (uint8_t)(0xC0u | (xd << 3) | d)}, 4u);
+    break;
+  case 23: /* MOVQ x, x */
+    put(p, &k, (const uint8_t[]){0xF3u, 0x0Fu, 0x7Eu, xx}, 4u);
+    break;
+  case 24: /* CVTSI2SS x, r32 or CVTTSS2SI r32, x */
+    if ((r >> 48) & 1u) {
+      put(p, &k, (const uint8_t[]){0xF3u, 0x0Fu, 0x2Au, (uint8_t)(0xC0u | (xd << 3) | d)}, 4u);
+    } else {
+      put(p, &k, (const uint8_t[]){0xF3u, 0x0Fu, 0x2Cu, (uint8_t)(0xC0u | (d << 3) | xs)}, 4u);
+    }
+    break;
+  case 25: /* COMISS x, x */
+    put(p, &k, (const uint8_t[]){0x0Fu, 0x2Fu, xx}, 3u);
+    break;
+  case 26: { /* MOVSS, MOVLPS or MOVHPS [EBP + disp8], x */
+    const uint8_t *op = kNarrowStore[(r >> 48) % 3u];
+    if (op[0]) {
+      p[k++] = op[0];
+    }
+    put(p, &k, (const uint8_t[]){0x0Fu, op[1], (uint8_t)(0x45u | (xs << 3)), disp}, 4u);
+    break;
+  }
+  case 27: /* PUSHAD ; POPAD: the stack owner reads every register */
+    put(p, &k, (const uint8_t[]){0x60u, 0x61u}, 2u);
+    *n = k;
+    return 2u;
+  case 28: /* OR ECX, 1 ; XOR EDX, EDX ; DIV ECX */
+    put(p, &k, (const uint8_t[]){0x83u, 0xC9u, 0x01u, 0x31u, 0xD2u, 0xF7u, 0xF1u}, 7u);
+    *n = k;
+    return 3u;
+  case 29: /* CPUID reads EAX and ECX */
+    put(p, &k, (const uint8_t[]){0x0Fu, 0xA2u}, 2u);
+    break;
+  case 30: /* MOV ESI, imm ; MOV EDI, imm ; MOVSD: deferred, then read by the string owner */
+    p[k++] = 0xBEu;
+    put_u32(p + k, STRING_AT + (uint32_t)((r >> 3) & 0x3FCu));
+    k += 4u;
+    p[k++] = 0xBFu;
+    put_u32(p + k, STRING_AT + 0x800u + (uint32_t)((r >> 13) & 0x3FCu));
+    k += 4u;
+    p[k++] = 0xA5u;
+    *n = k;
+    return 3u;
+  case 31: /* RCL r32, 1 through the ALU helper */
+    put(p, &k, (const uint8_t[]){0xD1u, (uint8_t)(0xD0u | d)}, 2u);
+    break;
+  case 32: /* MAXPS or SQRTPS x, x through the SIMD helper */
+    put(p, &k, (const uint8_t[]){0x0Fu, (r >> 48) & 1u ? 0x5Fu : 0x51u, xx}, 3u);
+    break;
+  case 33: /* IMUL r32, r32 with its flags read by the next ADC */
+    put(p, &k, (const uint8_t[]){0x0Fu, 0xAFu, (uint8_t)(0xC0u | (d << 3) | s), 0x11u, rr}, 5u);
+    *n = k;
+    return 2u;
+  case 34: /* SETcc r8, after a CMP the block recorded */
+    put(p, &k, (const uint8_t[]){0x39u, rr, 0x0Fu, (uint8_t)(0x90u + ((r >> 48) & 15u)), (uint8_t)(0xC0u | d)}, 5u);
+    *n = k;
+    return 2u;
+  default:
+    if ((r >> 48) & 1u) { /* FLD1 ; FSTP ST0 */
+      put(p, &k, (const uint8_t[]){0xD9u, 0xE8u, 0xDDu, 0xD8u}, 4u);
+      *n = k;
+      return 2u;
+    }
+    /* FLD1 ; MOV r32, r32 ; ADDPS x, x ; FSTP ST0: the packed form empties
+       the x87 mirror the MOV kept, which calls, with the MOV's write dirty */
+    put(p, &k, (const uint8_t[]){0xD9u, 0xE8u, 0x89u, rr, 0x0Fu, 0x58u, xx, 0xDDu, 0xD8u}, 9u);
+    *n = k;
+    return 4u;
+  }
+  *n = k;
+  return 1u;
+}
+
+static void seed(X86pCpu *cpu, uint64_t *s) {
+  x86p_cpu_reset(cpu);
+  for (int i = 0; i < kX86pRegCount; i++) {
+    cpu->reg[i] = (uint32_t)next(s);
+  }
+  cpu->reg[kX86pEsp] = STACK_AT;
+  cpu->reg[kX86pEbp] = EBP_AT;
+  uint8_t lanes[sizeof cpu->xmm];
+  for (size_t i = 0; i < sizeof lanes; i++) {
+    lanes[i] = (uint8_t)next(s);
+  }
+  memcpy(cpu->xmm, lanes, sizeof lanes);
+  cpu->eip = CODE_AT;
+}
+
+static int same(const X86pCpu *a, const X86pCpu *b) {
+  int ok = memcmp(a->reg, b->reg, sizeof a->reg) == 0 && a->eip == b->eip && memcmp(a->xmm, b->xmm, sizeof a->xmm) == 0;
+  ok = ok && x86p_cpu_eflags(a) == x86p_cpu_eflags(b);
+  if (!ok) {
+    for (int i = 0; i < kX86pRegCount; i++) {
+      if (a->reg[i] != b->reg[i]) {
+        printf("    reg %d interp=%08X jit=%08X\n", i, a->reg[i], b->reg[i]);
+      }
+    }
+    for (int i = 0; i < 8; i++) {
+      if (memcmp(a->xmm[i], b->xmm[i], sizeof a->xmm[i]) != 0) {
+        printf("    xmm%d differs\n", i);
+      }
+    }
+    printf("    eip interp=%08X jit=%08X eflags interp=%08X jit=%08X\n",
+           a->eip,
+           b->eip,
+           x86p_cpu_eflags(a),
+           x86p_cpu_eflags(b));
+  }
+  return ok;
+}
+
+static X86pMem whole_space(uint32_t guard) {
+  X86pMem mem = {0};
+  mem.host = g_space;
+  mem.lo = 0u;
+  mem.size = UINT32_MAX;
+  mem.guard_above = guard;
+  return mem;
+}
+
+/* Generates a program at CODE_AT ending in one of three terminators; returns
+   the instruction count the block must translate. */
+static unsigned program(uint64_t *s, unsigned round) {
+  uint32_t len = CODE_AT;
+  unsigned insns = 0;
+  const unsigned forms = 2u + round % 30u;
+  for (unsigned i = 0; i < forms && insns < MAX_PROGRAM_INSNS - 4u; i++) {
+    insns += put_form(g_space, &len, next(s) ^ (next(s) << 32));
+  }
+  switch (round % 3u) {
+  case 0: /* PFRCP MM0, MM0: no emitter, so the block ends before it */
+    memcpy(g_space + len, "\x0F\x0F\xC0\x96", 4u);
+    break;
+  case 1: /* JMP +16 */
+    memcpy(g_space + len, "\xE9\x10\x00\x00\x00", 5u);
+    insns++;
+    break;
+  default: /* JNZ +16 */
+    memcpy(g_space + len, "\x0F\x85\x10\x00\x00\x00", 6u);
+    insns++;
+    break;
+  }
+  return insns;
+}
+
+static void test_deferred_writes_match_the_interpreter(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  uint64_t s = 0xDEFE22EDull;
+  const X86pMem mem = whole_space(16u);
+  unsigned long deferred = 0;
+  unsigned retried = 0;
+  for (unsigned round = 0; round < 4000u; round++) {
+    X86pCpu ci;
+    X86pCpu cj;
+    X86pJitBlock blk;
+    char reason[192] = {0};
+    for (uint32_t i = 0; i < LOW_BYTES; i++) {
+      g_space[i] = (uint8_t)next(&s);
+    }
+    const unsigned insns = program(&s, round);
+    seed(&ci, &s);
+    cj = ci;
+    g_checks++;
+    if (jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+        blk.insns != insns) {
+      g_failed++;
+      printf("    FAIL round %u: %u of %u translated (%s, stopper %s)\n",
+             round,
+             blk.insns,
+             insns,
+             reason,
+             blk.stopper ? blk.stopper : "none");
+      continue;
+    }
+    deferred += blk.deferred_writes;
+    retried += blk.write_back_retried;
+    memcpy(g_before, g_space, LOW_BYTES);
+    X86pStepStatus st = kX86pStepOk;
+    for (unsigned i = 0; i < insns && st == kX86pStepOk; i++) {
+      st = x86p_step(&ci, &mem, NULL);
+    }
+    memcpy(g_interp, g_space, LOW_BYTES);
+    memcpy(g_space, g_before, LOW_BYTES);
+    const X86pJitExit got = x86p_jit_enter(&blk, &cj);
+    const X86pJitExit want = round % 3u == 0u ? kX86pJitExitUnsupported : kX86pJitExitBlockEnd;
+    g_checks++;
+    if (st != kX86pStepOk || got != want || !same(&ci, &cj) || memcmp(g_interp, g_space, LOW_BYTES) != 0) {
+      g_failed++;
+      printf("    FAIL round %u: %u instructions, interp %d, jit exit %d\n", round, insns, (int)st, (int)got);
+    }
+  }
+  printf("    %lu register write(s) deferred, %u block(s) retranslated by the fail-safe\n", deferred, retried);
+  CHECK(deferred > 4000u);
+  CHECK(retried == 0u);
+  jit_x64_harness_code_free(code, 65536);
+}
+
+/* A whole-space span without a guard bounds-checks every access, and a
+   bounded span is test_jit_x64's: both deliver faults to the guest, so
+   neither defers a write. */
+static void test_fault_delivering_mappings_store_every_write(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  /* MOV EAX, 1 ; ADD ECX, EAX ; MOVAPS XMM1, XMM2 ; ADDPS XMM1, XMM1 */
+  static const uint8_t kProgram[] = {0xB8u,
+                                     0x01u,
+                                     0x00u,
+                                     0x00u,
+                                     0x00u,
+                                     0x01u,
+                                     0xC1u,
+                                     0x0Fu,
+                                     0x28u,
+                                     0xCAu,
+                                     0x0Fu,
+                                     0x58u,
+                                     0xC9u,
+                                     0x0Fu,
+                                     0x0Fu,
+                                     0xC0u,
+                                     0x96u};
+  memcpy(g_space + CODE_AT, kProgram, sizeof kProgram);
+  X86pJitBlock blk;
+  char reason[192] = {0};
+  X86pMem mem = whole_space(16u);
+  CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+  CHECK(blk.deferred_writes == 4u);
+  mem = whole_space(0u);
+  CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+  CHECK(blk.deferred_writes == 0u);
+  mem = whole_space(8u); /* narrower than a sixteen-byte access */
+  CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+  CHECK(blk.deferred_writes == 0u);
+  mem.size = LOW_BYTES;
+  mem.guard_above = 16u;
+  CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+  CHECK(blk.deferred_writes == 0u);
+  jit_x64_harness_code_free(code, 65536);
+}
+
+int main(void) {
+  const size_t span = (size_t)UINT32_MAX + 1u + GUARD;
+  void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (space == MAP_FAILED) {
+    printf("SKIP: no 4 GB reservation on this host\n");
+    return 77;
+  }
+  g_space = space;
+  if (mprotect(g_space, LOW_BYTES, PROT_READ | PROT_WRITE) != 0) {
+    printf("FATAL: mprotect\n");
+    return 1;
+  }
+  printf("test_deferred_writes_match_the_interpreter\n");
+  test_deferred_writes_match_the_interpreter();
+  printf("test_fault_delivering_mappings_store_every_write\n");
+  test_fault_delivering_mappings_store_every_write();
+  munmap(space, span);
+  printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
+  return g_failed ? 1 : 0;
+}
+
+#else
+
+int main(void) {
+  printf("SKIP: needs a 4 GB reservation through mmap\n");
+  return 77;
+}
+
+#endif

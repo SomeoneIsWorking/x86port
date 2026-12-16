@@ -179,6 +179,14 @@ typedef struct X86pMem {
    * then drops the per-access bounds check for every access no wider than the
    * guard and lets the host VM fault, as it already does for any unmapped page
    * inside the span. 0 keeps the check.
+   *
+   * Setting it also says a host fault is not delivered to the guest, and that
+   * nothing reads or writes guest state from inside a running block (a fault
+   * handler, another thread). With a guard of 16 bytes or more the x64 JIT
+   * then keeps a block's register writes in host registers until the next
+   * block exit or helper call (jit_x64_internal.h, DEFERRED WRITE-BACK), so
+   * X86pCpu is exact there and nowhere between. A mapping with no guard
+   * delivers every fault to the guest with exact state.
    */
   uint32_t guard_above;
 } X86pMem;

@@ -294,6 +294,13 @@ typedef struct X86pJitBlock {
   /* That site, which a backend relowering a published block gives the same
      CALL again (jit_wasm_leaf.h); NULL without one. */
   struct X86pJitLeafSite *leaf_site;
+  /* Guest register writes the block leaves in host registers until an
+     observation point (jit_x64_internal.h, DEFERRED WRITE-BACK); 0 in a
+     mapping whose faults reach the guest. */
+  unsigned deferred_writes;
+  /* 1 when deferring hit its fail-safe and the block was translated again
+     with every write stored. */
+  unsigned write_back_retried;
 } X86pJitBlock;
 
 /*
