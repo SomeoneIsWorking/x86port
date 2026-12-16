@@ -208,20 +208,27 @@ void emit_alu_inline(BlockCtx *c,
    * must store where it loaded.
    */
   const int w = dst->size;
+  /* A write-back follows the result computed in EAX, which a host operand
+     may name: a destination written back goes through HOSTPTR_REG. */
+  X86pHostMem dst_mem = x86p_host_mem(HOSTPTR_REG, 0);
 
   if (dst->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, dst, insn_eip, w);
+    if (writes_dest) {
+      emit_mem_prepare_w(c, dst, insn_eip, w);
+    } else {
+      dst_mem = emit_mem_operand_w(c, dst, insn_eip, w);
+    }
     if (!flags_dead && carry_live) {
       x86p_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
     }
-    emit_load_w(c->e, kX64Rsi, HOSTPTR_REG, 0, w);
+    emit_load_w_m(c->e, kX64Rsi, dst_mem, w);
     emit_read_alu_src(c, kX64Rdx, src, w);
   } else if (src->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, src, insn_eip, w);
+    const X86pHostMem src_mem = emit_mem_operand_w(c, src, insn_eip, w);
     if (!flags_dead && carry_live) {
       x86p_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
     }
-    emit_load_w(c->e, kX64Rdx, HOSTPTR_REG, 0, w);
+    emit_load_w_m(c->e, kX64Rdx, src_mem, w);
     gpr_load(c, kX64Rsi, dst->reg, w);
   } else {
     if (!flags_dead && carry_live) {
@@ -254,7 +261,7 @@ void emit_alu_inline(BlockCtx *c,
 
   if (writes_dest) {
     if (dst->kind == kX86pOperandMem) {
-      emit_store_w(c->e, HOSTPTR_REG, 0, kX64Rax, w);
+      emit_store_w_m(c->e, dst_mem, kX64Rax, w);
     } else {
       gpr_store(c, dst->reg, kX64Rax, w);
     }

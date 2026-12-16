@@ -291,26 +291,34 @@ static void test_load64_every_base_and_displacement(void) {
   }
 }
 
-/* lea r64, [base + index] over every destination, base and index but RSP. */
-static void test_lea64_index_every_triple(void) {
-  for (int dst = 0; dst < kX64RegCount; dst++) {
-    for (int base = 0; base < kX64RegCount; base++) {
-      for (int index = 0; index < kX64RegCount; index++) {
+/* An X86pHostMem through lea, at both widths: every base (or none), every index
+   but RSP (or none), every scale, and each displacement size. */
+static void test_host_mem_every_form(void) {
+  static const int32_t kMemDisps[] = {0, 0x7F, -0x80, 0x12345};
+  for (int base = -1; base < kX64RegCount; base++) {
+    for (int index = -1; index < kX64RegCount; index++) {
+      for (unsigned k = 0; k < 16u && index != kX64Rsp; k++) {
+        const X86pHostReg dst = (X86pHostReg)((unsigned)(base + index + (int)k) & 15u);
+        X86pHostMem m = x86p_host_mem_index(
+            base < 0 ? kX64Rax : (X86pHostReg)base, index < 0 ? kX64Rax : (X86pHostReg)index, kMemDisps[k & 3u]);
+        m.based = base >= 0;
+        m.indexed = index >= 0;
+        m.scale = (uint8_t)(k >> 2);
         uint8_t buf[16];
         X86pEmit e;
-        if (index == kX64Rsp) {
-          continue;
-        }
         x86p_emit_init(&e, buf, sizeof buf);
-        x86p_emit_lea64_index(&e, (X86pHostReg)dst, (X86pHostReg)base, (X86pHostReg)index);
+        (k & 1u ? x86p_emit_lea32_m : x86p_emit_lea64_m)(&e, dst, m);
         const Decoded d = emit_and_decode(&e);
         if (!d.ok) {
           continue;
         }
+        const int64_t disp = base < 0 ? (int64_t)(int32_t)d.ops[1].mem.disp.value : d.ops[1].mem.disp.value;
         CHECK(d.insn.mnemonic == ZYDIS_MNEMONIC_LEA);
-        CHECK(reg_id(d.ops[0].reg.value) == dst && d.ops[0].size == 64u);
-        CHECK(reg_id(d.ops[1].mem.base) == base && reg_id(d.ops[1].mem.index) == index);
-        CHECK(d.ops[1].mem.scale == 1u && d.ops[1].mem.disp.value == 0);
+        CHECK(reg_id(d.ops[0].reg.value) == (int)dst && d.ops[0].size == (k & 1u ? 32u : 64u));
+        CHECK(base < 0 ? d.ops[1].mem.base == ZYDIS_REGISTER_NONE : reg_id(d.ops[1].mem.base) == base);
+        CHECK(index < 0 ? d.ops[1].mem.index == ZYDIS_REGISTER_NONE : reg_id(d.ops[1].mem.index) == index);
+        CHECK(index < 0 || d.ops[1].mem.scale == 1u << m.scale);
+        CHECK(disp == kMemDisps[k & 3u]);
       }
     }
   }
@@ -1154,7 +1162,7 @@ int main(void) {
   RUN(test_call_rel32);
   RUN(test_shift_every_op_and_register);
   RUN(test_load64_every_base_and_displacement);
-  RUN(test_lea64_index_every_triple);
+  RUN(test_host_mem_every_form);
   RUN(test_imul_and_test_immediate);
   RUN(test_packed_single);
   RUN(test_host_abi_argument_locations);

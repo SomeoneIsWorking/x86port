@@ -57,11 +57,13 @@
  * the block through a fault stub, or, after the divide helper's call, where
  * the base is already dead.
  *
- * The lea into HOSTPTR_REG is still one instruction per access: the access
- * emitters address [HOSTPTR_REG + 0]. Folding [MEMBASE_REG + offset] into
- * each access instead needs every emitter that reuses RAX or R11 between its
- * pointer and its access to name the pair; that is the next step if the lea
- * ranks.
+ * An access addresses [MEMBASE_REG + offset] itself (emit_mem_operand_w),
+ * with no host pointer formed first. The offset is EA_REG, formed by one
+ * 32-bit lea from the guest registers where they are, or in a guarded
+ * whole-space mapping the guest register's cache register when the address
+ * is that register alone. Only a form that needs the pointer in a register
+ * (a helper's argument) or computes into EAX before writing back (a
+ * read-modify-write) forms HOSTPTR_REG.
  */
 #define MEMBASE_REG kX64R10
 /*
@@ -219,6 +221,25 @@ void x86p_x64_emit_cond_slow_path(BlockCtx *c);
  */
 void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
 
+/*
+ * The guest operand of width `w` as a host memory operand, or a fault site,
+ * as emit_mem_prepare_w, without forming the host address in HOSTPTR_REG
+ * first: a high mapping's operand is [MEMBASE_REG + offset], a low one's
+ * [offset + base], an identity one's [offset]. In a guarded whole-space
+ * mapping, a guest address that is one cached register is the offset
+ * itself, with nothing copied.
+ *
+ * The operand names EA_REG, ADDR_TMP, MEMBASE_REG or a guest register's
+ * cache register: it is good until one of those is written, or a call, so a
+ * form that computes into EAX between its read and its write-back uses
+ * emit_mem_prepare_w instead.
+ */
+X86pHostMem emit_mem_operand_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
+
+/* The operand for EA_REG's address, already bounds-checked: the stack forms'
+   emit_mem_operand_w. */
+X86pHostMem emit_host_operand(BlockCtx *c);
+
 /* The pieces of that, for the forms that compose them differently
    (jit_x64_mem.c): LEA's offset without a segment base, the linear address an
    access uses, the bounds check whose returned site the caller binds, and the
@@ -296,34 +317,46 @@ static inline int32_t reg_off_w(int index, int w) {
    cleared rather than left alone because the value is about to be stored back
    at that width, and stale high bits would be written into the neighbouring
    part of a register the guest still owns. */
-static inline void emit_load_w(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp, int w) {
+static inline void emit_load_w_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m, int w) {
   if (w == 1) {
-    x86p_emit_load8_zx(e, dst, base, disp);
+    x86p_emit_load8_zx_m(e, dst, m);
   } else if (w == 2) {
-    x86p_emit_load16_zx(e, dst, base, disp);
+    x86p_emit_load16_zx_m(e, dst, m);
   } else {
-    x86p_emit_load32(e, dst, base, disp);
+    x86p_emit_load32_m(e, dst, m);
   }
+}
+
+static inline void emit_store_w_m(X86pEmit *e, X86pHostMem m, X86pHostReg src, int w) {
+  if (w == 1) {
+    x86p_emit_store8_reg_m(e, m, src);
+  } else if (w == 2) {
+    x86p_emit_store16_reg_m(e, m, src);
+  } else {
+    x86p_emit_store32_m(e, m, src);
+  }
+}
+
+static inline void emit_store_imm_w_m(X86pEmit *e, X86pHostMem m, uint32_t imm, int w) {
+  if (w == 1) {
+    x86p_emit_store8_imm_m(e, m, (uint8_t)(imm & 0xFFu));
+  } else if (w == 2) {
+    x86p_emit_store16_imm_m(e, m, (uint16_t)(imm & 0xFFFFu));
+  } else {
+    x86p_emit_store32_imm_m(e, m, imm);
+  }
+}
+
+static inline void emit_load_w(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp, int w) {
+  emit_load_w_m(e, dst, x86p_host_mem(base, disp), w);
 }
 
 static inline void emit_store_w(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src, int w) {
-  if (w == 1) {
-    x86p_emit_store8_reg(e, base, disp, src);
-  } else if (w == 2) {
-    x86p_emit_store16_reg(e, base, disp, src);
-  } else {
-    x86p_emit_store32(e, base, disp, src);
-  }
+  emit_store_w_m(e, x86p_host_mem(base, disp), src, w);
 }
 
 static inline void emit_store_imm_w(X86pEmit *e, X86pHostReg base, int32_t disp, uint32_t imm, int w) {
-  if (w == 1) {
-    x86p_emit_store8_imm(e, base, disp, (uint8_t)(imm & 0xFFu));
-  } else if (w == 2) {
-    x86p_emit_store16_imm(e, base, disp, (uint16_t)(imm & 0xFFFFu));
-  } else {
-    x86p_emit_store32_imm(e, base, disp, imm);
-  }
+  emit_store_imm_w_m(e, x86p_host_mem(base, disp), imm, w);
 }
 
 void emit_epilogue(X86pEmit *e, uint32_t next_eip, X86pJitExit exit);

@@ -111,6 +111,38 @@ void x86p_emit_init(X86pEmit *e, void *buf, size_t cap);
    must be DISCARDED, not truncated and run. */
 int x86p_emit_ok(const X86pEmit *e);
 
+/*
+ * A memory operand: [base + index << scale + disp]. An operand with neither a
+ * base nor an index is the absolute [disp32]. The index may not be RSP, which
+ * no encoding names as one: an emitter given it refuses the block (as an
+ * overflow) rather than misencoding. Every `_m` form below takes one, and its
+ * plain form is the `_m` form of x86p_host_mem(base, disp), byte for byte.
+ */
+typedef struct X86pHostMem {
+  X86pHostReg base;
+  X86pHostReg index;
+  uint8_t based;
+  uint8_t indexed;
+  uint8_t scale; /* the index's shift, 0 to 3 */
+  int32_t disp;
+} X86pHostMem;
+
+static inline X86pHostMem x86p_host_mem(X86pHostReg base, int32_t disp) {
+  X86pHostMem m = {base, kX64Rax, 1u, 0u, 0u, disp};
+  return m;
+}
+
+static inline X86pHostMem x86p_host_mem_index(X86pHostReg base, X86pHostReg index, int32_t disp) {
+  X86pHostMem m = {base, index, 1u, 1u, 0u, disp};
+  return m;
+}
+
+/* `m`, `d` bytes further on. */
+static inline X86pHostMem x86p_host_mem_offset(X86pHostMem m, int32_t d) {
+  m.disp += d;
+  return m;
+}
+
 /* ---- moves ------------------------------------------------------------- */
 
 /* mov r32, imm32 */
@@ -124,6 +156,7 @@ void x86p_emit_mov_r32_r32(X86pEmit *e, X86pHostReg dst, X86pHostReg src);
 
 /* mov r32, [base + disp] */
 void x86p_emit_load32(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp);
+void x86p_emit_load32_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m);
 
 /* mov r64, [base + disp] -- eight bytes of host state at once. */
 void x86p_emit_load64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp);
@@ -133,9 +166,11 @@ void x86p_emit_imul_r64_r64(X86pEmit *e, X86pHostReg dst, X86pHostReg src);
 
 /* mov [base + disp], r32 */
 void x86p_emit_store32(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src);
+void x86p_emit_store32_m(X86pEmit *e, X86pHostMem m, X86pHostReg src);
 
 /* mov [base + disp], r64 */
 void x86p_emit_store64(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src);
+void x86p_emit_store64_m(X86pEmit *e, X86pHostMem m, X86pHostReg src);
 
 /* mov r64, imm64 -- how the address of a helper function reaches the code. */
 void x86p_emit_mov_r64_imm64(X86pEmit *e, X86pHostReg dst, uint64_t imm);
@@ -143,6 +178,11 @@ void x86p_emit_mov_r64_imm64(X86pEmit *e, X86pHostReg dst, uint64_t imm);
 /* lea r64, [base + disp] -- an ADDRESS inside the guest CPU struct, for a
    helper that takes a pointer to part of it. */
 void x86p_emit_lea64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp);
+void x86p_emit_lea64_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m);
+
+/* lea r32, m -- a guest address: the sum wraps at 4 GB, as the guest's does,
+   whatever the registers' upper halves hold. */
+void x86p_emit_lea32_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m);
 
 /* lea r64, [base + index] -- a guest access's host address, from the
    mapping's base and the zero-extended 32-bit offset into it. `index` may
@@ -183,9 +223,11 @@ size_t x86p_emit_here(const X86pEmit *e);
 
 /* mov dword [base + disp], imm32 */
 void x86p_emit_store32_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint32_t imm);
+void x86p_emit_store32_imm_m(X86pEmit *e, X86pHostMem m, uint32_t imm);
 
 /* mov byte [base + disp], imm8 -- for the one-byte fields of X86pFlags. */
 void x86p_emit_store8_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint8_t imm);
+void x86p_emit_store8_imm_m(X86pEmit *e, X86pHostMem m, uint8_t imm);
 
 /* ---- arithmetic -------------------------------------------------------- */
 
@@ -256,16 +298,20 @@ typedef enum X86pHostHalfLoad { kX64Movlps = 0x12, kX64Movhps = 0x16 } X86pHostH
    guest vector at any address can be moved. */
 void x86p_emit_movups_load(X86pEmit *e, X86pHostXmm dst, X86pHostReg base, int32_t disp);
 void x86p_emit_movups_store(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostXmm src);
+void x86p_emit_movups_load_m(X86pEmit *e, X86pHostXmm dst, X86pHostMem m);
+void x86p_emit_movups_store_m(X86pEmit *e, X86pHostMem m, X86pHostXmm src);
 
 /* <op>ps xmm, xmm -- dst = dst op src, lane by lane. */
 void x86p_emit_packed_ps(X86pEmit *e, X86pHostPacked op, X86pHostXmm dst, X86pHostXmm src);
 
 /* movlps / movhps xmm, [base+disp]: eight bytes into one half. */
 void x86p_emit_half_load(X86pEmit *e, X86pHostHalfLoad op, X86pHostXmm dst, X86pHostReg base, int32_t disp);
+void x86p_emit_half_load_m(X86pEmit *e, X86pHostHalfLoad op, X86pHostXmm dst, X86pHostMem m);
 
 /* movss xmm, [base+disp] (lane 0 loaded, the rest zeroed) and movss xmm, xmm
    (lane 0 copied, the rest kept). */
 void x86p_emit_movss_load(X86pEmit *e, X86pHostXmm dst, X86pHostReg base, int32_t disp);
+void x86p_emit_movss_load_m(X86pEmit *e, X86pHostXmm dst, X86pHostMem m);
 void x86p_emit_movss_rr(X86pEmit *e, X86pHostXmm dst, X86pHostXmm src);
 
 /* shufps xmm, xmm, imm8. */
@@ -316,10 +362,12 @@ void x86p_emit_bswap_r32(X86pEmit *e, X86pHostReg dst);
 
 /* mov byte [base + disp], r8 -- same RAX..RBX restriction as setcc. */
 void x86p_emit_store8_reg(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src);
+void x86p_emit_store8_reg_m(X86pEmit *e, X86pHostMem m, X86pHostReg src);
 
 /* movzx r32, byte [base + disp] -- a one-byte guest field widened without
    carrying whatever happened to be in the upper bits of the destination. */
 void x86p_emit_load8_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp);
+void x86p_emit_load8_zx_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m);
 
 /*
  * The 16-bit forms, for guest operands of width 2.
@@ -331,6 +379,9 @@ void x86p_emit_load8_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t 
 void x86p_emit_load16_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp);
 void x86p_emit_store16_reg(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src);
 void x86p_emit_store16_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint16_t imm);
+void x86p_emit_load16_zx_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m);
+void x86p_emit_store16_reg_m(X86pEmit *e, X86pHostMem m, X86pHostReg src);
+void x86p_emit_store16_imm_m(X86pEmit *e, X86pHostMem m, uint16_t imm);
 
 /* <alu> r64, imm8 (sign-extended) -- REX.W 83 /op ib. Only ever an address or
    stack-pointer adjustment; guest values are never 64-bit. */

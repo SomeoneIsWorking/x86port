@@ -41,41 +41,67 @@
  * functions rather than a flag, because a flag at a call site is a thing to
  * get the wrong way round.
  */
-void emit_address_parts(BlockCtx *c, const X86pOperand *o) {
+static unsigned scale_shift(uint8_t scale) {
+  switch (scale) {
+  case 2:
+    return 1u;
+  case 4:
+    return 2u;
+  case 8:
+    return 3u;
+  default:
+    return 0u;
+  }
+}
+
+/* A low-byte index register (index_low_byte) is masked to eight bits before
+   it is scaled, which no host addressing form does: it is summed in steps. */
+static void emit_address_steps(BlockCtx *c, const X86pOperand *o) {
   X86pEmit *e = c->e;
-  int have_base = (o->base >= 0);
-  if (have_base) {
+  if (o->base >= 0) {
     gpr_load(c, EA_REG, o->base, 4);
   } else {
     x86p_emit_mov_r32_imm32(e, EA_REG, 0u);
   }
-  if (o->index >= 0) {
-    unsigned shift = 0u;
-    switch (o->scale) {
-    case 2:
-      shift = 1u;
-      break;
-    case 4:
-      shift = 2u;
-      break;
-    case 8:
-      shift = 3u;
-      break;
-    default:
-      shift = 0u;
-      break;
-    }
-    gpr_load(c, ADDR_TMP, o->index, 4);
-    if (o->index_low_byte) {
-      x86p_emit_alu_r32_imm32(e, kX64And, ADDR_TMP, 0xFFu);
-    }
-    if (shift) {
-      x86p_emit_shift_r32_imm8(e, kX64Shl, ADDR_TMP, (uint8_t)shift);
-    }
-    x86p_emit_alu_r32_r32(e, kX64Add, EA_REG, ADDR_TMP);
+  const unsigned shift = scale_shift(o->scale);
+  gpr_load(c, ADDR_TMP, o->index, 4);
+  x86p_emit_alu_r32_imm32(e, kX64And, ADDR_TMP, 0xFFu);
+  if (shift) {
+    x86p_emit_shift_r32_imm8(e, kX64Shl, ADDR_TMP, (uint8_t)shift);
   }
+  x86p_emit_alu_r32_r32(e, kX64Add, EA_REG, ADDR_TMP);
   if (o->disp != 0) {
     x86p_emit_alu_r32_imm32(e, kX64Add, EA_REG, (uint32_t)o->disp);
+  }
+}
+
+/* One 32-bit lea from the registers where they are -- cached, or loaded into
+   EA_REG and ADDR_TMP -- which sums, scales and wraps as the guest does. */
+void emit_address_parts(BlockCtx *c, const X86pOperand *o) {
+  X86pEmit *e = c->e;
+  if (o->index >= 0 && o->index_low_byte) {
+    emit_address_steps(c, o);
+    return;
+  }
+  X86pHostMem m = x86p_host_mem(EA_REG, (int32_t)o->disp);
+  m.based = 0u;
+  if (o->base >= 0) {
+    m.base = gpr_source(c, o->base, EA_REG);
+    m.based = 1u;
+  }
+  if (o->index >= 0) {
+    m.index = gpr_source(c, o->index, ADDR_TMP);
+    m.indexed = 1u;
+    m.scale = (uint8_t)scale_shift(o->scale);
+  }
+  if (!m.based && !m.indexed) {
+    x86p_emit_mov_r32_imm32(e, EA_REG, (uint32_t)o->disp);
+  } else if (m.based && !m.indexed && m.disp == 0) {
+    if (m.base != EA_REG) {
+      x86p_emit_mov_r32_r32(e, EA_REG, m.base);
+    }
+  } else {
+    x86p_emit_lea32_m(e, EA_REG, m);
   }
 }
 
@@ -163,31 +189,41 @@ void emit_bounds_check(BlockCtx *c, int w, uint32_t insn_eip) {
   note_fault(c, emit_bounds_compare(c->e, &c->plan, w), insn_eip);
 }
 
-/* HOSTPTR_REG = host + (EA - lo). plan_offset_reg already holds the offset,
-   and writing a 32-bit register zero-extends, so the 64-bit add gets a clean
-   offset. An identity mapping's offset IS the guest address, and the 32-bit
-   move zero-extends it into the pointer without a base to add. A base below
-   2 GB is a sign-extended disp32, so one lea (7 bytes) does it. A base above
-   that is held in MEMBASE_REG (jit_x64_internal.h, THE MAPPING BASE
-   REGISTER), loaded when the block's flow has not loaded it since the last
-   call or bound jump, and the pointer is one lea from it. */
-void emit_host_pointer(BlockCtx *c) {
+/* The host operand for the offset into the mapping in `offset` (EA - lo, a
+   zero-extended 32-bit value). An identity mapping's offset IS the host
+   address. A base below 2 GB is a sign-extended disp32. A base above that is
+   held in MEMBASE_REG (jit_x64_internal.h, THE MAPPING BASE REGISTER), loaded
+   when the block's flow has not loaded it since the last call or bound jump. */
+static X86pHostMem host_operand(BlockCtx *c, X86pHostReg offset) {
   X86pEmit *e = c->e;
   const MemPlan *plan = &c->plan;
   if (plan_is_identity(plan)) {
-    x86p_emit_mov_r32_r32(e, HOSTPTR_REG, EA_REG);
-    return;
+    return x86p_host_mem(offset, 0);
   }
   if (plan->host <= (uint64_t)INT32_MAX) {
-    x86p_emit_lea64(e, HOSTPTR_REG, plan_offset_reg(plan), (int32_t)plan->host);
-    return;
+    return x86p_host_mem(offset, (int32_t)plan->host);
   }
   if (!c->membase_live || c->membase_epoch != block_flow_epoch(e)) {
     x86p_emit_mov_r64_imm64(e, MEMBASE_REG, plan->host);
     c->membase_live = 1;
     c->membase_epoch = block_flow_epoch(e);
   }
-  x86p_emit_lea64_index(e, HOSTPTR_REG, MEMBASE_REG, plan_offset_reg(plan));
+  return x86p_host_mem_index(MEMBASE_REG, offset, 0);
+}
+
+/* HOSTPTR_REG = host + (EA - lo), for a form that needs the address in a
+   register: one lea of the host operand, or for an identity mapping a 32-bit
+   move, which zero-extends. */
+void emit_host_pointer(BlockCtx *c) {
+  if (plan_is_identity(&c->plan)) {
+    x86p_emit_mov_r32_r32(c->e, HOSTPTR_REG, EA_REG);
+    return;
+  }
+  x86p_emit_lea64_m(c->e, HOSTPTR_REG, host_operand(c, plan_offset_reg(&c->plan)));
+}
+
+X86pHostMem emit_host_operand(BlockCtx *c) {
+  return host_operand(c, plan_offset_reg(&c->plan));
 }
 
 void note_fault(BlockCtx *c, X86pEmitSite site, uint32_t eip) {
@@ -211,6 +247,16 @@ void note_divide_fault(BlockCtx *c, X86pEmitSite site) {
     return;
   }
   c->e->overflow = 1;
+}
+
+X86pHostMem emit_mem_operand_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w) {
+  if (plan_is_guarded(&c->plan, w) && o->base >= 0 && o->index < 0 && o->disp == 0 && o->seg != (uint8_t)kX86pSegFs &&
+      o->seg != (uint8_t)kX86pSegGs) {
+    return host_operand(c, gpr_source(c, o->base, EA_REG));
+  }
+  emit_effective_address(c, o);
+  emit_bounds_check(c, w, insn_eip);
+  return host_operand(c, plan_offset_reg(&c->plan));
 }
 
 /* Leave HOSTPTR_REG pointing at the guest operand, or jump to the fault stub. */

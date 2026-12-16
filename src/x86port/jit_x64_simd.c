@@ -119,17 +119,18 @@ static int move_is_emittable(const X86pInsn *insn) {
 static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   const int quad = insn->simd == kX86pSimdMovq;
+  X86pHostMem mem = x86p_host_mem(HOSTPTR_REG, 0);
   if (d->kind == kX86pOperandMem || s->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, d->kind == kX86pOperandMem ? d : s, pc, quad ? 8 : 4);
+    mem = emit_mem_operand_w(c, d->kind == kX86pOperandMem ? d : s, pc, quad ? 8 : 4);
   }
   if (!xmm(d)) {
     const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16;
     if (quad) {
       x86p_emit_load64(c->e, kX64Rsi, CPU_REG, from);
-      x86p_emit_store64(c->e, HOSTPTR_REG, 0, kX64Rsi);
+      x86p_emit_store64_m(c->e, mem, kX64Rsi);
     } else if (d->kind == kX86pOperandMem) {
       x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from);
-      x86p_emit_store32(c->e, HOSTPTR_REG, 0, kX64Rsi);
+      x86p_emit_store32_m(c->e, mem, kX64Rsi);
     } else {
       x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from);
       gpr_store(c, d->reg, kX64Rsi, 4);
@@ -139,9 +140,9 @@ static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   if (s->kind == kX86pOperandMem) {
     if (quad) {
       x86p_emit_packed_ps(c->e, kX64Xorps, kX64Xmm0, kX64Xmm0);
-      x86p_emit_half_load(c->e, kX64Movlps, kX64Xmm0, HOSTPTR_REG, 0);
+      x86p_emit_half_load_m(c->e, kX64Movlps, kX64Xmm0, mem);
     } else {
-      x86p_emit_movss_load(c->e, kX64Xmm0, HOSTPTR_REG, 0); /* zeroes lanes 1-3 */
+      x86p_emit_movss_load_m(c->e, kX64Xmm0, mem); /* zeroes lanes 1-3 */
     }
   } else if (quad) {
     x86p_emit_movups_load(c->e, kX64Xmm1, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16);
@@ -342,13 +343,14 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   const int memory_dst = d->kind == kX86pOperandMem;
   const int memory_src = s->kind == kX86pOperandMem;
+  X86pHostMem mem = x86p_host_mem(HOSTPTR_REG, 0);
   if (memory_dst || memory_src) {
-    emit_mem_prepare_w(c,
-                       memory_dst ? d : s,
-                       pc,
-                       insn->simd == kX86pSimdMovss || scalar_op((X86pSimdOp)insn->simd) ? 4
-                       : insn->simd == kX86pSimdMovlps || insn->simd == kX86pSimdMovhps  ? 8
-                                                                                         : 16);
+    mem = emit_mem_operand_w(c,
+                             memory_dst ? d : s,
+                             pc,
+                             insn->simd == kX86pSimdMovss || scalar_op((X86pSimdOp)insn->simd) ? 4
+                             : insn->simd == kX86pSimdMovlps || insn->simd == kX86pSimdMovhps  ? 8
+                                                                                               : 16);
   }
   /*
    * A guest XMM register is written and read as a whole: sixteen-byte host
@@ -374,7 +376,7 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
       const int imm = shuffles((X86pSimdOp)insn->simd);
       X86pHostXmm source = kX64Xmm1;
       if (memory_src) {
-        x86p_emit_movups_load(c->e, kX64Xmm1, HOSTPTR_REG, 0);
+        x86p_emit_movups_load_m(c->e, kX64Xmm1, mem);
       } else {
         source = xmm_load(c, s->reg, kX64Xmm1);
       }
@@ -387,7 +389,7 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   if (scalar_op((X86pSimdOp)insn->simd)) {
     X86pHostXmm source = kX64Xmm1;
     if (memory_src) {
-      x86p_emit_movss_load(c->e, kX64Xmm1, HOSTPTR_REG, 0); /* the four bytes the guest reads */
+      x86p_emit_movss_load_m(c->e, kX64Xmm1, mem); /* the four bytes the guest reads */
     } else {
       source = xmm_load(c, s->reg, kX64Xmm1);
     }
@@ -398,7 +400,7 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   }
   if (memory_dst) {
     if (insn->simd == kX86pSimdMovaps) {
-      x86p_emit_movups_store(c->e, HOSTPTR_REG, 0, xmm_load(c, s->reg, kX64Xmm0));
+      x86p_emit_movups_store_m(c->e, mem, xmm_load(c, s->reg, kX64Xmm0));
       return;
     }
     /* MOVSS m32, MOVLPS m64 and MOVHPS m64, from X86pCpu.xmm, which the cache
@@ -407,14 +409,14 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     const int32_t words = insn->simd == kX86pSimdMovss ? 1 : 2;
     for (int32_t k = 0; k < words; k++) {
       x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from + 4 * k);
-      x86p_emit_store32(c->e, HOSTPTR_REG, 4 * k, kX64Rsi);
+      x86p_emit_store32_m(c->e, x86p_host_mem_offset(mem, 4 * k), kX64Rsi);
     }
     return;
   }
   if (insn->simd == kX86pSimdMovaps) {
     if (memory_src) {
       const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
-      x86p_emit_movups_load(c->e, value, HOSTPTR_REG, 0);
+      x86p_emit_movups_load_m(c->e, value, mem);
       xmm_store(c, d->reg, value);
     } else {
       xmm_store(c, d->reg, xmm_load(c, s->reg, kX64Xmm0));
@@ -423,19 +425,19 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   }
   if (insn->simd == kX86pSimdMovss && memory_src) {
     const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
-    x86p_emit_movss_load(c->e, value, HOSTPTR_REG, 0); /* zeroes lanes 1-3 */
+    x86p_emit_movss_load_m(c->e, value, mem); /* zeroes lanes 1-3 */
     xmm_store(c, d->reg, value);
     return;
   }
   if (insn->simd == kX86pSimdMovlps || insn->simd == kX86pSimdMovhps) {
     const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
-    x86p_emit_half_load(c->e, insn->simd == kX86pSimdMovlps ? kX64Movlps : kX64Movhps, value, HOSTPTR_REG, 0);
+    x86p_emit_half_load_m(c->e, insn->simd == kX86pSimdMovlps ? kX64Movlps : kX64Movhps, value, mem);
     xmm_store(c, d->reg, value);
     return;
   }
   X86pHostXmm source = kX64Xmm1;
   if (memory_src) {
-    x86p_emit_movups_load(c->e, kX64Xmm1, HOSTPTR_REG, 0);
+    x86p_emit_movups_load_m(c->e, kX64Xmm1, mem);
   } else {
     source = xmm_load(c, s->reg, kX64Xmm1);
   }

@@ -89,7 +89,7 @@ static uint32_t put_mem(uint8_t *p, unsigned reg, uint64_t r) {
   const unsigned scale = (unsigned)(r >> 8) & 3u;
   uint32_t n = 0;
   uint32_t ea = 0;
-  switch (r % 9u) {
+  switch (r % 10u) {
   case 0: /* [EBX + disp8], wrapping to the bottom */
     p[n++] = (uint8_t)(0x40u | (reg << 3) | 3u);
     p[n] = (uint8_t)(0x10u + (r >> 12) % 0x60u);
@@ -136,6 +136,17 @@ static uint32_t put_mem(uint8_t *p, unsigned reg, uint64_t r) {
     put_u32(p + n, ea);
     n += 4u;
     return n;
+  case 9: { /* [EDI], [ESI] or [EBP+0]: the address is the register alone */
+    static const unsigned kBase[3] = {7u, 6u, 5u};
+    static const uint32_t kAt[3] = {EDI_AT, ESI_AT, EBP_AT};
+    const unsigned k = (unsigned)(r >> 12) % 3u;
+    p[n++] = (uint8_t)((kBase[k] == 5u ? 0x40u : 0x00u) | (reg << 3) | kBase[k]);
+    if (kBase[k] == 5u) {
+      p[n++] = 0u;
+    }
+    ea = kAt[k];
+    break;
+  }
   default: /* [EBP + ESI*1 + disp32]: base and index sum past 4 GB */
     p[n++] = (uint8_t)(0x84u | (reg << 3));
     p[n++] = (uint8_t)((6u << 3) | 5u);
@@ -380,7 +391,7 @@ static void test_memory_forms_match_the_interpreter(void) {
 }
 
 /* A run of accesses with nothing between them that calls or joins loads the
-   base once. */
+   base once, and forms no host pointer. */
 static void test_one_base_load_per_straight_run(void) {
   void *code = jit_x64_harness_code_alloc(65536);
   CHECK(code != NULL);
@@ -412,33 +423,73 @@ static void test_one_base_load_per_straight_run(void) {
     loads += memcmp(bytes + i, want, sizeof want) == 0;
   }
   CHECK(loads == 1u);
+  /* And the accesses address [r10 + offset] themselves: no lea r11, [r10 +
+     index] (4D 8D 1C) forms a host pointer first. */
+  unsigned pointers = 0;
+  for (size_t i = 0; i + 3u <= blk.host_bytes; i++) {
+    pointers += bytes[i] == 0x4Du && bytes[i + 1u] == 0x8Du && bytes[i + 2u] == 0x1Cu;
+  }
+  CHECK(pointers == 0u);
   jit_x64_harness_code_free(code, 65536);
+}
+
+/* Back the bottom and the top page of a 4 GB reservation, and run the
+   differential through it; the base load count only where the base is high. */
+static int run_space(uint8_t *space) {
+  g_space = space;
+  if (mprotect(g_space, LOW_BYTES, PROT_READ | PROT_WRITE) != 0 ||
+      mprotect(g_space + TOP_PAGE, 4096u, PROT_READ | PROT_WRITE) != 0) {
+    printf("FATAL: mprotect\n");
+    return 0;
+  }
+  printf("test_memory_forms_match_the_interpreter (host base %p)\n", (void *)g_space);
+  test_memory_forms_match_the_interpreter();
+  if ((uintptr_t)g_space > (uintptr_t)INT32_MAX) {
+    printf("test_one_base_load_per_straight_run\n");
+    test_one_base_load_per_straight_run();
+  }
+  return 1;
 }
 
 int main(void) {
   const size_t span = (size_t)UINT32_MAX + 1u + GUARD;
-  void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (space == MAP_FAILED) {
+  void *high = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (high == MAP_FAILED) {
     printf("SKIP: no 4 GB reservation on this host\n");
     return 77;
   }
-  g_space = space;
-  if ((uintptr_t)g_space <= (uintptr_t)INT32_MAX) {
+  if ((uintptr_t)high <= (uintptr_t)INT32_MAX) {
     printf("SKIP: the reservation landed below 2 GB, where the base is a displacement\n");
     return 77;
   }
-  if (mprotect(g_space, LOW_BYTES, PROT_READ | PROT_WRITE) != 0 ||
-      mprotect(g_space + TOP_PAGE, 4096u, PROT_READ | PROT_WRITE) != 0) {
-    printf("FATAL: mprotect\n");
+  if (!run_space(high)) {
     return 1;
   }
-  printf("test_memory_forms_match_the_interpreter\n");
-  test_memory_forms_match_the_interpreter();
-  printf("test_one_base_load_per_straight_run\n");
-  test_one_base_load_per_straight_run();
+  munmap(high, span);
+  /* A base below 2 GB is the operand's displacement instead: a hint, which a
+     host may decline. */
+  void *low = MAP_FAILED;
+  for (uintptr_t want = 0x10000000u; want < 0x80000000u && (low == MAP_FAILED || (uintptr_t)low > INT32_MAX);
+       want += 0x10000000u) {
+    if (low != MAP_FAILED) {
+      munmap(low, span);
+    }
+    /* An address hint is an integer by nature. */
+    void *const hint = (void *)want; /* NOLINT(performance-no-int-to-ptr) */
+    low = mmap(hint, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  }
+  if (low != MAP_FAILED && (uintptr_t)low <= (uintptr_t)INT32_MAX) {
+    if (!run_space(low)) {
+      return 1;
+    }
+  } else {
+    printf("    SKIP low base: no reservation below 2 GB on this host\n");
+  }
+  if (low != MAP_FAILED) {
+    munmap(low, span);
+  }
   printf("%lu form(s), %lu address(es) wrapped past 4 GB to the bottom\n", g_forms, g_wrapped);
   CHECK(g_wrapped > g_forms / 8u);
-  munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;
 }

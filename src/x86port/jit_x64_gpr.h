@@ -61,6 +61,12 @@
    emit_load_w's contract, with reg_off_w's naming of a byte register. */
 void gpr_load(BlockCtx *c, X86pHostReg dst, int reg, int w);
 
+/* The host register holding dword guest register `reg`, to read in place:
+   its cache register, loaded first unless live, or `scratch` loaded when it
+   has none. Every write to a cache register is 32 bits wide, so a live one's
+   upper half is zero and it can index a host address as it stands. */
+X86pHostReg gpr_source(BlockCtx *c, int reg, X86pHostReg scratch);
+
 /* Store `src` (or `imm`) to guest register operand `reg` at width `w`. */
 void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w);
 void gpr_store_imm(BlockCtx *c, int reg, uint32_t imm, int w);

@@ -266,8 +266,7 @@ void x86p_x64_emit_cmovcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, 
   /* CARRY_REG survives the address computation, as SETcc relies on. */
   x86p_emit_mov_r32_r32(c->e, CARRY_REG, kX64Rax);
   if (src->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, src, insn_eip, w);
-    emit_load_w(c->e, kX64Rsi, HOSTPTR_REG, 0, w);
+    emit_load_w_m(c->e, kX64Rsi, emit_mem_operand_w(c, src, insn_eip, w), w);
   } else {
     gpr_load(c, kX64Rsi, src->reg, w);
   }
@@ -284,8 +283,7 @@ void x86p_x64_emit_setcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, i
   emit_condition_value(c, insn->cond, last_kind, last_w, 0);
   if (dst->kind == kX86pOperandMem) {
     x86p_emit_mov_r32_r32(c->e, CARRY_REG, kX64Rax);
-    emit_mem_prepare_w(c, dst, insn_eip, 1);
-    x86p_emit_store8_reg(c->e, HOSTPTR_REG, 0, CARRY_REG);
+    x86p_emit_store8_reg_m(c->e, emit_mem_operand_w(c, dst, insn_eip, 1), CARRY_REG);
     return;
   }
   gpr_store(c, dst->reg, kX64Rax, 1);

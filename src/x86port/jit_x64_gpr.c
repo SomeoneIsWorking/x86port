@@ -81,6 +81,20 @@ void gpr_load(BlockCtx *c, X86pHostReg dst, int reg, int w) {
   }
 }
 
+X86pHostReg gpr_source(BlockCtx *c, int reg, X86pHostReg scratch) {
+  X86pHostReg host;
+  refresh(c);
+  if (!cache_reg(c, reg, 1, &host)) {
+    x86p_emit_load32(c->e, scratch, CPU_REG, reg_off(reg));
+    return scratch;
+  }
+  if (!(c->gpr_live & (1u << reg))) {
+    x86p_emit_load32(c->e, host, CPU_REG, reg_off(reg));
+    c->gpr_live |= 1u << reg;
+  }
+  return host;
+}
+
 void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w) {
   int shift;
   const int r = dword_reg(reg, w, &shift);

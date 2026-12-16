@@ -270,8 +270,7 @@ void emit_call_rel(BlockCtx *c, uint32_t return_eip, uint32_t target, uint32_t i
 
 static void emit_read_branch_target(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip) {
   if (o->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, o, insn_eip, 4);
-    x86p_emit_load32(c->e, TARGET_REG, HOSTPTR_REG, 0);
+    x86p_emit_load32_m(c->e, TARGET_REG, emit_mem_operand_w(c, o, insn_eip, 4));
     return;
   }
   gpr_load(c, TARGET_REG, o->reg, 4);
@@ -362,8 +361,7 @@ void emit_call_indirect(BlockCtx *c, const X86pInsn *insn, uint32_t return_eip, 
 void emit_ret(BlockCtx *c, uint32_t release, uint32_t insn_eip) {
   gpr_load(c, EA_REG, kX86pEsp, 4);
   emit_bounds_check(c, 4, insn_eip);
-  emit_host_pointer(c);
-  x86p_emit_load32(c->e, kX64Rsi, HOSTPTR_REG, 0);
+  x86p_emit_load32_m(c->e, kX64Rsi, emit_host_operand(c));
 
   x86p_emit_mov_r32_r32(c->e, kX64Rdx, EA_REG);
   x86p_emit_alu_r32_imm32(c->e, kX64Add, kX64Rdx, 4u + release);

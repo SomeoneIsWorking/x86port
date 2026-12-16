@@ -99,6 +99,44 @@ static void modrm_mem(X86pEmit *e, X86pHostReg reg, X86pHostReg base, int32_t di
   }
 }
 
+/*
+ * REX and ModRM (+ SIB, + displacement) for an X86pHostMem. An operand with
+ * a base and no index is modrm_mem's, byte for byte. With an index there is
+ * always a SIB byte; with no base, SIB base 101 at mod 00 means a disp32 and
+ * no base register.
+ */
+static void rex_m(X86pEmit *e, int w, X86pHostReg r, const X86pHostMem *m) {
+  const unsigned x = m->indexed ? (unsigned)m->index >> 3 : 0u;
+  const unsigned b = m->based ? (unsigned)m->base >> 3 : 0u;
+  const uint8_t v = (uint8_t)(0x40u | (w ? 0x08u : 0u) | (((unsigned)r >> 3) << 2) | (x << 1) | b);
+  if (v != 0x40u) {
+    put(e, v);
+  }
+}
+
+static void modrm_m(X86pEmit *e, X86pHostReg reg, const X86pHostMem *m) {
+  if (m->based && !m->indexed) {
+    modrm_mem(e, reg, m->base, m->disp);
+    return;
+  }
+  if (m->indexed && m->index == kX64Rsp) {
+    e->overflow = 1; /* no SIB names RSP as an index: refuse, do not misencode */
+    return;
+  }
+  const unsigned base = m->based ? (unsigned)m->base & 7u : 5u;
+  int mod = 0;
+  if (m->based && (m->disp != 0 || base == 5u)) {
+    mod = m->disp >= -128 && m->disp <= 127 ? 1 : 2;
+  }
+  put(e, (uint8_t)(((unsigned)mod << 6) | (((unsigned)reg & 7u) << 3) | 4u));
+  put(e, (uint8_t)(((unsigned)m->scale << 6) | ((m->indexed ? (unsigned)m->index & 7u : 4u) << 3) | base));
+  if (mod == 1) {
+    put(e, (uint8_t)(uint32_t)m->disp);
+  } else if (mod == 2 || !m->based) {
+    put32(e, (uint32_t)m->disp);
+  }
+}
+
 /* ---- moves ------------------------------------------------------------- */
 
 void x86p_emit_mov_r32_imm32(X86pEmit *e, X86pHostReg dst, uint32_t imm) {
@@ -119,10 +157,14 @@ void x86p_emit_mov_r32_r32(X86pEmit *e, X86pHostReg dst, X86pHostReg src) {
   modrm_reg(e, src, dst);
 }
 
-void x86p_emit_load32(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
-  rex(e, 0, dst, base);
+void x86p_emit_load32_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m) {
+  rex_m(e, 0, dst, &m);
   put(e, 0x8Bu);
-  modrm_mem(e, dst, base, disp);
+  modrm_m(e, dst, &m);
+}
+
+void x86p_emit_load32(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
+  x86p_emit_load32_m(e, dst, x86p_host_mem(base, disp));
 }
 
 void x86p_emit_load64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
@@ -138,16 +180,24 @@ void x86p_emit_imul_r64_r64(X86pEmit *e, X86pHostReg dst, X86pHostReg src) {
   modrm_reg(e, dst, src);
 }
 
-void x86p_emit_store32(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src) {
-  rex(e, 0, src, base);
+void x86p_emit_store32_m(X86pEmit *e, X86pHostMem m, X86pHostReg src) {
+  rex_m(e, 0, src, &m);
   put(e, 0x89u);
-  modrm_mem(e, src, base, disp);
+  modrm_m(e, src, &m);
+}
+
+void x86p_emit_store32(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src) {
+  x86p_emit_store32_m(e, x86p_host_mem(base, disp), src);
+}
+
+void x86p_emit_store64_m(X86pEmit *e, X86pHostMem m, X86pHostReg src) {
+  rex_m(e, 1, src, &m);
+  put(e, 0x89u);
+  modrm_m(e, src, &m);
 }
 
 void x86p_emit_store64(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src) {
-  rex(e, 1, src, base);
-  put(e, 0x89u);
-  modrm_mem(e, src, base, disp);
+  x86p_emit_store64_m(e, x86p_host_mem(base, disp), src);
 }
 
 void x86p_emit_mov_r64_imm64(X86pEmit *e, X86pHostReg dst, uint64_t imm) {
@@ -157,23 +207,26 @@ void x86p_emit_mov_r64_imm64(X86pEmit *e, X86pHostReg dst, uint64_t imm) {
   put32(e, (uint32_t)(imm >> 32));
 }
 
-void x86p_emit_lea64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
-  rex(e, 1, dst, base);
+void x86p_emit_lea64_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m) {
+  rex_m(e, 1, dst, &m);
   put(e, 0x8Du);
-  modrm_mem(e, dst, base, disp);
+  modrm_m(e, dst, &m);
 }
 
-/* REX.W 8D /r with a SIB byte: scale 1, `index`, `base`. A base whose low
-   bits are 101 (RBP, R13) has no mod-00 form, so it takes a zero disp8. */
-void x86p_emit_lea64_index(X86pEmit *e, X86pHostReg dst, X86pHostReg base, X86pHostReg index) {
-  const unsigned no_disp = ((unsigned)base & 7u) != 5u;
-  put(e, (uint8_t)(0x48u | (((unsigned)dst >> 3) << 2) | (((unsigned)index >> 3) << 1) | ((unsigned)base >> 3)));
+void x86p_emit_lea64(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
+  x86p_emit_lea64_m(e, dst, x86p_host_mem(base, disp));
+}
+
+/* The 32-bit operand size keeps the low half of the 64-bit address sum, which
+   depends only on the low halves of the registers: the guest's 32-bit wrap. */
+void x86p_emit_lea32_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m) {
+  rex_m(e, 0, dst, &m);
   put(e, 0x8Du);
-  put(e, (uint8_t)((no_disp ? 0x00u : 0x40u) | (((unsigned)dst & 7u) << 3) | 4u));
-  put(e, (uint8_t)((((unsigned)index & 7u) << 3) | ((unsigned)base & 7u)));
-  if (!no_disp) {
-    put(e, 0u);
-  }
+  modrm_m(e, dst, &m);
+}
+
+void x86p_emit_lea64_index(X86pEmit *e, X86pHostReg dst, X86pHostReg base, X86pHostReg index) {
+  x86p_emit_lea64_m(e, dst, x86p_host_mem_index(base, index, 0));
 }
 
 void x86p_emit_lea_rip(X86pEmit *e, X86pHostReg dst, size_t target_off) {
@@ -217,18 +270,26 @@ size_t x86p_emit_here(const X86pEmit *e) {
   return e->len;
 }
 
-void x86p_emit_store32_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint32_t imm) {
-  rex(e, 0, kX64Rax, base);
+void x86p_emit_store32_imm_m(X86pEmit *e, X86pHostMem m, uint32_t imm) {
+  rex_m(e, 0, kX64Rax, &m);
   put(e, 0xC7u);
-  modrm_mem(e, kX64Rax, base, disp); /* /0 */
+  modrm_m(e, kX64Rax, &m); /* /0 */
   put32(e, imm);
 }
 
-void x86p_emit_store8_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint8_t imm) {
-  rex(e, 0, kX64Rax, base);
+void x86p_emit_store32_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint32_t imm) {
+  x86p_emit_store32_imm_m(e, x86p_host_mem(base, disp), imm);
+}
+
+void x86p_emit_store8_imm_m(X86pEmit *e, X86pHostMem m, uint8_t imm) {
+  rex_m(e, 0, kX64Rax, &m);
   put(e, 0xC6u);
-  modrm_mem(e, kX64Rax, base, disp); /* /0 */
+  modrm_m(e, kX64Rax, &m); /* /0 */
   put(e, imm);
+}
+
+void x86p_emit_store8_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint8_t imm) {
+  x86p_emit_store8_imm_m(e, x86p_host_mem(base, disp), imm);
 }
 
 /* ---- arithmetic -------------------------------------------------------- */
@@ -290,18 +351,26 @@ void x86p_emit_shift_r32_cl(X86pEmit *e, X86pHostShift op, X86pHostReg dst) {
 
 /* [REX] 0F 10 /r and 0F 11 /r. The XMM number takes the ModRM reg field and
    REX.R exactly as a general register would. */
-void x86p_emit_movups_load(X86pEmit *e, X86pHostXmm dst, X86pHostReg base, int32_t disp) {
-  rex(e, 0, (X86pHostReg)dst, base);
+void x86p_emit_movups_load_m(X86pEmit *e, X86pHostXmm dst, X86pHostMem m) {
+  rex_m(e, 0, (X86pHostReg)dst, &m);
   put(e, 0x0Fu);
   put(e, 0x10u);
-  modrm_mem(e, (X86pHostReg)dst, base, disp);
+  modrm_m(e, (X86pHostReg)dst, &m);
+}
+
+void x86p_emit_movups_load(X86pEmit *e, X86pHostXmm dst, X86pHostReg base, int32_t disp) {
+  x86p_emit_movups_load_m(e, dst, x86p_host_mem(base, disp));
+}
+
+void x86p_emit_movups_store_m(X86pEmit *e, X86pHostMem m, X86pHostXmm src) {
+  rex_m(e, 0, (X86pHostReg)src, &m);
+  put(e, 0x0Fu);
+  put(e, 0x11u);
+  modrm_m(e, (X86pHostReg)src, &m);
 }
 
 void x86p_emit_movups_store(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostXmm src) {
-  rex(e, 0, (X86pHostReg)src, base);
-  put(e, 0x0Fu);
-  put(e, 0x11u);
-  modrm_mem(e, (X86pHostReg)src, base, disp);
+  x86p_emit_movups_store_m(e, x86p_host_mem(base, disp), src);
 }
 
 /* [REX] 0F op /r, register direct. */
@@ -312,20 +381,28 @@ void x86p_emit_packed_ps(X86pEmit *e, X86pHostPacked op, X86pHostXmm dst, X86pHo
   modrm_reg(e, (X86pHostReg)dst, (X86pHostReg)src);
 }
 
-void x86p_emit_half_load(X86pEmit *e, X86pHostHalfLoad op, X86pHostXmm dst, X86pHostReg base, int32_t disp) {
-  rex(e, 0, (X86pHostReg)dst, base);
+void x86p_emit_half_load_m(X86pEmit *e, X86pHostHalfLoad op, X86pHostXmm dst, X86pHostMem m) {
+  rex_m(e, 0, (X86pHostReg)dst, &m);
   put(e, 0x0Fu);
   put(e, (uint8_t)op);
-  modrm_mem(e, (X86pHostReg)dst, base, disp);
+  modrm_m(e, (X86pHostReg)dst, &m);
+}
+
+void x86p_emit_half_load(X86pEmit *e, X86pHostHalfLoad op, X86pHostXmm dst, X86pHostReg base, int32_t disp) {
+  x86p_emit_half_load_m(e, op, dst, x86p_host_mem(base, disp));
 }
 
 /* F3 [REX] 0F 10: the mandatory prefix precedes REX. */
-void x86p_emit_movss_load(X86pEmit *e, X86pHostXmm dst, X86pHostReg base, int32_t disp) {
+void x86p_emit_movss_load_m(X86pEmit *e, X86pHostXmm dst, X86pHostMem m) {
   put(e, 0xF3u);
-  rex(e, 0, (X86pHostReg)dst, base);
+  rex_m(e, 0, (X86pHostReg)dst, &m);
   put(e, 0x0Fu);
   put(e, 0x10u);
-  modrm_mem(e, (X86pHostReg)dst, base, disp);
+  modrm_m(e, (X86pHostReg)dst, &m);
+}
+
+void x86p_emit_movss_load(X86pEmit *e, X86pHostXmm dst, X86pHostReg base, int32_t disp) {
+  x86p_emit_movss_load_m(e, dst, x86p_host_mem(base, disp));
 }
 
 void x86p_emit_movss_rr(X86pEmit *e, X86pHostXmm dst, X86pHostXmm src) {
@@ -414,21 +491,29 @@ void x86p_emit_setcc_r8(X86pEmit *e, unsigned cc, X86pHostReg dst) {
   put(e, (uint8_t)(0xC0u | ((unsigned)dst & 7u))); /* /0, mod=11 */
 }
 
-void x86p_emit_store8_reg(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src) {
+void x86p_emit_store8_reg_m(X86pEmit *e, X86pHostMem m, X86pHostReg src) {
   if ((unsigned)src > (unsigned)kX64Rbx) {
     e->overflow = 1;
     return;
   }
-  rex(e, 0, src, base);
+  rex_m(e, 0, src, &m);
   put(e, 0x88u);
-  modrm_mem(e, src, base, disp);
+  modrm_m(e, src, &m);
+}
+
+void x86p_emit_store8_reg(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src) {
+  x86p_emit_store8_reg_m(e, x86p_host_mem(base, disp), src);
+}
+
+void x86p_emit_load8_zx_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m) {
+  rex_m(e, 0, dst, &m);
+  put(e, 0x0Fu);
+  put(e, 0xB6u);
+  modrm_m(e, dst, &m);
 }
 
 void x86p_emit_load8_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
-  rex(e, 0, dst, base);
-  put(e, 0x0Fu);
-  put(e, 0xB6u);
-  modrm_mem(e, dst, base, disp);
+  x86p_emit_load8_zx_m(e, dst, x86p_host_mem(base, disp));
 }
 
 /*
@@ -439,29 +524,41 @@ void x86p_emit_load8_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t 
  * all but a different instruction. That ordering is the whole trap in these
  * three, and it assembles cleanly either way.
  */
-void x86p_emit_load16_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
+void x86p_emit_load16_zx_m(X86pEmit *e, X86pHostReg dst, X86pHostMem m) {
   /* movzx r32, r/m16 -- the destination's upper bits are CLEARED, which is what
      makes it safe to store the low 16 back without carrying stale bits. */
-  rex(e, 0, dst, base);
+  rex_m(e, 0, dst, &m);
   put(e, 0x0Fu);
   put(e, 0xB7u);
-  modrm_mem(e, dst, base, disp);
+  modrm_m(e, dst, &m);
+}
+
+void x86p_emit_load16_zx(X86pEmit *e, X86pHostReg dst, X86pHostReg base, int32_t disp) {
+  x86p_emit_load16_zx_m(e, dst, x86p_host_mem(base, disp));
+}
+
+void x86p_emit_store16_reg_m(X86pEmit *e, X86pHostMem m, X86pHostReg src) {
+  put(e, 0x66u);
+  rex_m(e, 0, src, &m);
+  put(e, 0x89u);
+  modrm_m(e, src, &m);
 }
 
 void x86p_emit_store16_reg(X86pEmit *e, X86pHostReg base, int32_t disp, X86pHostReg src) {
+  x86p_emit_store16_reg_m(e, x86p_host_mem(base, disp), src);
+}
+
+void x86p_emit_store16_imm_m(X86pEmit *e, X86pHostMem m, uint16_t imm) {
   put(e, 0x66u);
-  rex(e, 0, src, base);
-  put(e, 0x89u);
-  modrm_mem(e, src, base, disp);
+  rex_m(e, 0, kX64Rax, &m);
+  put(e, 0xC7u);
+  modrm_m(e, kX64Rax, &m); /* /0 */
+  put(e, (uint8_t)(imm & 0xFFu));
+  put(e, (uint8_t)((imm >> 8) & 0xFFu));
 }
 
 void x86p_emit_store16_imm(X86pEmit *e, X86pHostReg base, int32_t disp, uint16_t imm) {
-  put(e, 0x66u);
-  rex(e, 0, kX64Rax, base);
-  put(e, 0xC7u);
-  modrm_mem(e, kX64Rax, base, disp); /* /0 */
-  put(e, (uint8_t)(imm & 0xFFu));
-  put(e, (uint8_t)((imm >> 8) & 0xFFu));
+  x86p_emit_store16_imm_m(e, x86p_host_mem(base, disp), imm);
 }
 
 void x86p_emit_alu_r64_imm8(X86pEmit *e, X86pHostAlu op, X86pHostReg dst, int8_t imm) {
