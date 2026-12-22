@@ -90,6 +90,35 @@ static void put(uint8_t *p, uint32_t *n, const uint8_t *bytes, uint32_t count) {
    chaining translation's block (jit_x64_internal.h, SIDE EXITS). */
 static unsigned g_side_exits;
 
+/* A dword operation a branch after it can test on the host's flags, or whose
+   record it must read. */
+static void put_flag_writer(uint8_t *p, uint32_t *n, uint64_t r) {
+  static const uint8_t kRegReg[] = {0x39u, 0x85u, 0x01u, 0x29u, 0x21u, 0x31u, 0x09u};
+  const unsigned d = gpr(r >> 8), s = gpr(r >> 12);
+  const uint8_t mem = (uint8_t)(0x45u | (s << 3)), disp = (uint8_t)((r >> 16) & 0xFCu);
+  switch (r % 8u) {
+  case 0: /* INC or DEC r32 */
+    put(p, n, (const uint8_t[]){(uint8_t)(((r >> 24) & 1u ? 0x40u : 0x48u) + d)}, 1u);
+    break;
+  case 1: /* ADD, OR, ADC, SBB, AND, SUB, XOR, CMP r32, imm8 */
+    put(p, n, (const uint8_t[]){0x83u, (uint8_t)(0xC0u | ((r >> 24) & 7u) << 3 | d), (uint8_t)(r >> 32)}, 3u);
+    break;
+  case 2: /* CMP or TEST [EBP + disp8], r32 ; CMP r32, [EBP + disp8] */
+    put(p, n, (const uint8_t[]){(r >> 24) & 1u ? 0x39u : (r >> 25) & 1u ? 0x85u : 0x3Bu, mem, disp}, 3u);
+    break;
+  case 3: /* CMP dword [EBP + disp8], imm8 */
+    put(p, n, (const uint8_t[]){0x83u, 0x7Du, disp, (uint8_t)(r >> 32)}, 4u);
+    break;
+  case 4: /* TEST r32, imm32 */
+    put(p, n, (const uint8_t[]){0xF7u, (uint8_t)(0xC0u | d), 0u, 0u, 0u, 0u}, 6u);
+    put_u32(p + *n - 4u, (uint32_t)(r >> 24));
+    break;
+  default:
+    put(p, n, (const uint8_t[]){kRegReg[(r >> 24) % sizeof kRegReg], (uint8_t)(0xC0u | (s << 3) | d)}, 2u);
+    break;
+  }
+}
+
 /* One instruction or short group at p + *n; returns its instruction count. */
 static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
   static const uint8_t kAlu[] = {0x01u, 0x29u, 0x31u, 0x21u, 0x09u, 0x39u, 0x85u};
@@ -114,16 +143,20 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
     *n = k + over;
     return 1u;
   }
-  if (g_side_exits != 0u && (r >> 60) < 3u) { /* CMP r32, r32 or nothing ; Jcc +disp */
+  if (g_side_exits != 0u && (r >> 60) < 3u) { /* a flag writer or nothing ; Jcc +disp ; CMP or nothing */
     unsigned count = 1u;
     if ((r >> 48) & 1u) {
-      p[k++] = 0x39u;
-      p[k++] = rr;
+      put_flag_writer(p, &k, r >> 8);
       count++;
     }
     g_side_exits--;
     p[k++] = (uint8_t)(0x70u + ((r >> 49) & 15u));
     p[k++] = (uint8_t)(((r >> 24) & 0x7Fu) | 1u); /* never the next instruction */
+    if ((r >> 53) & 1u) {                         /* no flag outlives the branch where it is not taken */
+      p[k++] = 0x39u;
+      p[k++] = rr;
+      count++;
+    }
     *n = k;
     return count;
   }
@@ -897,9 +930,7 @@ static void test_loops_match_the_interpreter(void) {
     }
     const uint64_t r = next(&s);
     if (r % 5u != 0u) { /* a compare or an arithmetic form, then the Jcc */
-      static const uint8_t kFlagWriters[4] = {0x39u, 0x01u, 0x29u, 0x85u};
-      g_space[len++] = kFlagWriters[(r >> 8) % 4u];
-      g_space[len++] = (uint8_t)(0xC0u | (gpr(r >> 12) << 3) | gpr(r >> 16));
+      put_flag_writer(g_space, &len, r >> 4);
       if ((r >> 28) & 1u) { /* a write between them */
         g_space[len++] = 0x89u;
         g_space[len++] = (uint8_t)(0xC0u | (gpr(r >> 32) << 3) | gpr(r >> 36));
