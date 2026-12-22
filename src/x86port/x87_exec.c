@@ -73,9 +73,6 @@ static long double read_float(Ctx *c, int size) {
 static long double read_integer(Ctx *c, int size) {
   return read_value(c, size, 1);
 }
-static void write_float(Ctx *c, int size, long double value) {
-  memory_status(c, x86p_x87_write_value(c->fpu, c->mem, c->addr, (unsigned)size, 0, value));
-}
 
 /*
  * The second operand of an arithmetic instruction, which comes from one of
@@ -129,24 +126,27 @@ static void execute(Ctx *c) {
   const X86pOperand *o0 = &in->operand[0];
 
   switch ((X86pX87Insn)in->x87) {
+  /* FLD and FST copy in the register file's own type. Through a long double a
+     signalling NaN or an unnormal changed on a host whose long double is not
+     x87's. */
   case kX86pX87InsnLoad: {
-    long double v;
+    X86pX87Reg v;
     if (c->has_mem) {
-      v = read_float(c, o0->size);
+      memory_status(c, x86p_x87_read_value_raw(c->mem, c->addr, o0->size, 0, &v));
       if (c->status != kX86pX87ExecOk) {
         return;
       }
     } else if (o0->kind == kX86pOperandSt) {
       /* FLD ST(i) reads BEFORE the push, because the push moves TOP and would
          renumber the very position being read. */
-      if (!x86p_x87_get(f, o0->reg, &v)) {
+      if (!x86p_x87_get_raw(f, o0->reg, &v)) {
         return;
       }
     } else {
       c->status = kX86pX87ExecUnsupported;
       return;
     }
-    x86p_x87_push(f, v);
+    x86p_x87_push_raw(f, v);
     return;
   }
 
@@ -165,17 +165,17 @@ static void execute(Ctx *c) {
   }
 
   case kX86pX87InsnStore: {
-    long double v;
-    if (!x86p_x87_get(f, 0, &v)) {
+    X86pX87Reg v;
+    if (!x86p_x87_get_raw(f, 0, &v)) {
       return;
     }
     if (c->has_mem) {
-      write_float(c, o0->size, v);
+      memory_status(c, x86p_x87_write_value_raw(f, c->mem, c->addr, o0->size, 0, v));
       if (c->status != kX86pX87ExecOk) {
         return; /* and NOTHING is popped: a store that faulted did not happen */
       }
     } else if (o0->kind == kX86pOperandSt) {
-      x86p_x87_set(f, o0->reg, v);
+      x86p_x87_set_raw(f, o0->reg, v);
     } else {
       c->status = kX86pX87ExecUnsupported;
       return;

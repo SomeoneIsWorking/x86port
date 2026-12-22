@@ -13,10 +13,12 @@
 #include "jit_x87_predicates.h"
 
 /* Emit one X87 instruction. The caller has already checked the matching
-   predicate. None of these write EFLAGS. */
+   predicate. Only emit_x87_compare_flags writes EFLAGS, as an Explicit record. */
 void emit_x87_load(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_x87_arith(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_x87_compare_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
+void emit_x87_compare_flags(BlockCtx *c, const X86pInsn *insn);
+void emit_x87_m80(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_x87_store_reg(BlockCtx *c, const X86pInsn *insn);
 void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_x87_constant(BlockCtx *c, const X86pInsn *insn);

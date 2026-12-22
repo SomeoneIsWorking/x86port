@@ -278,7 +278,8 @@ static int can_emit(const X86pInsn *insn) {
            (insn->x87 == kX86pX87InsnWait && insn->operands == 0) || x87_load_is_emittable(insn) ||
            x87_arith_is_emittable(insn) || x87_store_reg_is_emittable(insn) || x87_store_mem_is_emittable(insn) ||
            x87_compare_mem_is_emittable(insn) || x87_constant_is_emittable(insn) || x87_status_ax_is_emittable(insn) ||
-           x87_clear_exceptions_is_emittable(insn);
+           x87_clear_exceptions_is_emittable(insn) || x87_compare_flags_is_emittable(insn) ||
+           x87_m80_is_emittable(insn);
   default:
     return 0;
   }
@@ -742,6 +743,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     ctx.leaf_user = env->leaf_user;
     ctx.leaf_sites = env->leaf_sites;
   }
+  /* A guarded whole-space mapping: a host fault there never reaches the guest
+     (jit_flag_liveness.h). */
+  const int memory_unobserved = mem->lo == 0u && mem->size == UINT32_MAX && mem->guard_above >= 16u;
   emit_prologue(&e, ctx.plan.host);
   if (e.len > X86P_JIT_PROLOGUE_BYTES) {
     say(reason, reason_len, "internal: the prologue emitted %zu bytes, past %u", e.len, X86P_JIT_PROLOGUE_BYTES);
@@ -843,8 +847,16 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     }
 
     /* What the dead-flag scan needs, as the emit loop stands at this instruction. */
-    const X86pJitFlagScan flag_scan = {
-        mem, eip, boundary, boundary_user, count, MAX_INSNS, e.len + X86P_A64_X87_ROUTINE_BYTES, code_cap, can_emit};
+    const X86pJitFlagScan flag_scan = {mem,
+                                       eip,
+                                       boundary,
+                                       boundary_user,
+                                       count,
+                                       MAX_INSNS,
+                                       e.len + X86P_A64_X87_ROUTINE_BYTES,
+                                       code_cap,
+                                       can_emit,
+                                       memory_unobserved};
 
     switch (insn.op) {
     case kX86pInsnNop:
@@ -949,6 +961,12 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
         emit_x87_status_ax(&ctx);
       } else if (x87_clear_exceptions_is_emittable(&insn)) {
         emit_x87_clear_exceptions(&ctx);
+      } else if (x87_compare_flags_is_emittable(&insn)) {
+        emit_x87_compare_flags(&ctx, &insn);
+        last_kind = (int)kX86pFlagsExplicit;
+        last_w = -1;
+      } else if (x87_m80_is_emittable(&insn)) {
+        emit_x87_m80(&ctx, &insn, pc);
       } else {
         emit_x87_load(&ctx, &insn, pc);
       }

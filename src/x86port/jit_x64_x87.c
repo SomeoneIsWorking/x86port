@@ -13,6 +13,7 @@
  */
 #include "jit_x64_x87.h"
 #include "jit_x64_x87_inline.h"
+#include "jit_x87_helpers.h"
 
 #include "cpu.h"
 #include "emit_x64.h"
@@ -458,15 +459,23 @@ void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   x87_inline_end(c, &fast);
 }
 
+int x64_x87_is_emittable(const X86pInsn *insn) {
+  return x87_register_is_emittable(insn) || x87_fn_is_emittable(insn) || x87_control_is_emittable(insn) ||
+         (insn->x87 == kX86pX87InsnWait && insn->operands == 0) || x87_load_is_emittable(insn) ||
+         x87_arith_is_emittable(insn) || x87_store_reg_is_emittable(insn) || x87_store_mem_is_emittable(insn) ||
+         x87_compare_mem_is_emittable(insn) || x87_constant_is_emittable(insn) || x87_status_ax_is_emittable(insn) ||
+         x87_clear_exceptions_is_emittable(insn) || x87_compare_flags_is_emittable(insn) || x87_m80_is_emittable(insn);
+}
+
 /*
  * FLD m80 / FSTP m80 -- the ten-byte operand, copied rather than converted.
  *
- * The x64 backend alone admits these: the AArch64 and wasm emitters hand a
- * memory operand to their helpers as 64 bits, which ten bytes do not fit. Here
- * the bytes are already addressable, so the load passes the operand's host
- * pointer straight to jit_x87_push_f80 -- the decode every widened m32/m64
- * operand above goes through -- and no inline mirror form exists for either,
- * so emit_x87 flushes the mirror first.
+ * The wasm emitter alone lacks these: it hands a memory operand to its helpers
+ * as 64 bits, which ten bytes do not fit. Here the bytes are already
+ * addressable, so the load passes the operand's host pointer straight to
+ * jit_x87_push_f80 -- the decode every widened m32/m64 operand above goes
+ * through -- and no inline mirror form exists for either, so emit_x87 flushes
+ * the mirror first.
  *
  * The store keeps the interpreter's order, as emit_x87_store_mem does: read
  * ST(0), and only when it is not empty encode it, bounds-check the ten bytes,
@@ -474,21 +483,6 @@ void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
  * The encoding crosses emit_mem_prepare_w in R9 (bytes 0-7) and R8 (bytes 8-9),
  * which the address path does not touch.
  */
-int x64_x87_m80_is_emittable(const X86pInsn *insn) {
-  const X86pOperand *o0 = &insn->operand[0];
-  return x87_values_are_emittable() && (insn->x87 == kX86pX87InsnLoad || insn->x87 == kX86pX87InsnStore) &&
-         !insn->x87_mem_int && insn->operands == 1 && o0->kind == kX86pOperandMem && o0->size == 10 && !o0->addr16;
-}
-
-int x64_x87_is_emittable(const X86pInsn *insn) {
-  return x87_register_is_emittable(insn) || x87_fn_is_emittable(insn) || x87_control_is_emittable(insn) ||
-         (insn->x87 == kX86pX87InsnWait && insn->operands == 0) || x87_load_is_emittable(insn) ||
-         x87_arith_is_emittable(insn) || x87_store_reg_is_emittable(insn) || x87_store_mem_is_emittable(insn) ||
-         x87_compare_mem_is_emittable(insn) || x87_constant_is_emittable(insn) || x87_status_ax_is_emittable(insn) ||
-         x87_clear_exceptions_is_emittable(insn) || x87_compare_flags_is_emittable(insn) ||
-         x64_x87_m80_is_emittable(insn);
-}
-
 /* ST(0) as its ten-byte encoding; 0, and nothing written, when it is empty. */
 static int jit_x87_top_f80(const X86pX87 *x87, uint8_t f80[10]) {
   X86pX87Reg value;
@@ -551,21 +545,13 @@ void emit_x87_control(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   }
 }
 
-/* An empty register leaves the flags as they were, and they are recorded again
-   as the word they stand for: the translator then knows the record is Explicit
-   after every FCOMI. */
-static void x87_compare_flags_call(X86pCpu *cpu, uint32_t index, uint32_t pops) {
-  x86p_flags_set_explicit(&cpu->flags, x86p_eflags(&cpu->flags));
-  x86p_x87_compare_flags_pop(&cpu->x87, &cpu->flags, (int)index, pops);
-}
-
 /* FCOMI/FUCOMI(P) through the helper: the inline form's slow path. */
 static void emit_x87_compare_flags(BlockCtx *c, const X86pInsn *insn) {
   const int index = insn->operands == 2 ? insn->operand[1].reg : insn->operand[0].reg;
   x86p_emit_mov_r64_r64(c->e, X86P_JIT_HOST_ARG0, CPU_REG);
   x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG1, (uint32_t)index);
   x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG2, insn->x87_pops);
-  x87_call(c->e, (const void *)&x87_compare_flags_call);
+  x87_call(c->e, (const void *)&x86p_jit_x87_compare_flags);
 }
 
 void emit_x87_fn(BlockCtx *c, const X86pInsn *insn) {
@@ -638,7 +624,7 @@ void emit_x87(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
     c->x87_kept = 1;
   } else {
     x87_cache_flush(c);
-    if (x64_x87_m80_is_emittable(insn)) {
+    if (x87_m80_is_emittable(insn)) {
       emit_x87_m80(c, insn, insn_eip);
     } else if (x87_fn_is_emittable(insn)) {
       emit_x87_fn(c, insn);

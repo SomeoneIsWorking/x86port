@@ -181,6 +181,8 @@ static X86pJitExit run_the_rest(const Case *k,
   if (g_leaves && !left_early) {
     fail(k->name, "the block was expected to leave early");
   }
+#else
+  (void)left_early;
 #endif
   return exit_code;
 }

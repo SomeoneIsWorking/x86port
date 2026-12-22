@@ -41,5 +41,13 @@ int x86p_jit_x87_arith_reg(X86pX87 *f, uint32_t dst, uint32_t src, uint32_t op, 
 int x86p_jit_x87_compare_mem_bits(
     X86pX87 *f, uint32_t lo, uint32_t hi, uint32_t width, uint32_t integer, uint32_t pops);
 int x86p_jit_x87_copy(X86pX87 *f, uint32_t src, uint32_t dst, uint32_t push, uint32_t pops);
+/* FCOMI/FUCOMI(P) against ST(index), recording the flags as an explicit word. */
+void x86p_jit_x87_compare_flags(X86pCpu *cpu, uint32_t index, uint32_t pops);
+/* FLD m80 / FSTP m80 at a checked host address. A store asks first whether
+   ST(0) is occupied, which raises the stack fault when it is not: an empty one
+   looks at no address. */
+int x86p_jit_x87_occupied(X86pX87 *f);
+void x86p_jit_x87_load_f80(X86pX87 *f, const uint8_t *at);
+void x86p_jit_x87_store_f80(X86pX87 *f, uint8_t *at, uint32_t pops);
 
 #endif

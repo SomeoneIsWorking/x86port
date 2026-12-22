@@ -176,3 +176,10 @@ int x87_compare_flags_is_emittable(const X86pInsn *insn) {
   return insn->operands == 2 && o0->kind == kX86pOperandSt && o0->reg == 0 && o1->kind == kX86pOperandSt &&
          o1->reg >= 0 && o1->reg < X86P_X87_REGS;
 }
+
+/* FLD m80 / FSTP m80, the ten-byte operand. */
+int x87_m80_is_emittable(const X86pInsn *insn) {
+  const X86pOperand *o0 = &insn->operand[0];
+  return x87_values_are_emittable() && (insn->x87 == kX86pX87InsnLoad || insn->x87 == kX86pX87InsnStore) &&
+         !insn->x87_mem_int && insn->operands == 1 && o0->kind == kX86pOperandMem && o0->size == 10 && !o0->addr16;
+}

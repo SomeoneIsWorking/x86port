@@ -275,6 +275,39 @@ void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   x86p_a64_emit_bind(e, done);
 }
 
+/* FCOMI/FUCOMI(P). */
+void emit_x87_compare_flags(BlockCtx *c, const X86pInsn *insn) {
+  const int index = insn->operands == 2 ? insn->operand[1].reg : insn->operand[0].reg;
+  x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
+  x86p_a64_emit_mov_w_imm32(c->e, kA64X1, (uint32_t)index);
+  x86p_a64_emit_mov_w_imm32(c->e, kA64X2, insn->x87_pops);
+  x87_call(c->e, (const void *)&x86p_jit_x87_compare_flags);
+}
+
+/* FLD m80 / FSTP m80: the helpers copy the ten bytes at the checked address.
+   An empty ST(0) stores nothing, so it faults on no address. */
+void emit_x87_m80(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
+  X86pA64Emit *e = c->e;
+  const X86pOperand *o = &insn->operand[0];
+  X86pA64EmitSite empty;
+  if (insn->x87 == kX86pX87InsnLoad) {
+    emit_mem_prepare_w(c, o, insn_eip, 10);
+    x86p_a64_emit_mov_x_x(e, kA64X1, HOSTPTR_REG);
+    x87_lea_self(e);
+    x87_call(e, (const void *)&x86p_jit_x87_load_f80);
+    return;
+  }
+  x87_lea_self(e);
+  x87_call(e, (const void *)&x86p_jit_x87_occupied);
+  empty = x86p_a64_emit_cbz_w(e, kA64X0);
+  emit_mem_prepare_w(c, o, insn_eip, 10);
+  x86p_a64_emit_mov_x_x(e, kA64X1, HOSTPTR_REG);
+  x86p_a64_emit_mov_w_imm32(e, kA64X2, insn->x87_pops);
+  x87_lea_self(e);
+  x87_call(e, (const void *)&x86p_jit_x87_store_f80);
+  x86p_a64_emit_bind(e, empty);
+}
+
 void emit_x87_control(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   const int32_t offset = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, control));
   emit_mem_prepare_w(c, &insn->operand[0], insn_eip, 2);

@@ -183,3 +183,29 @@ int x86p_jit_x87_copy(X86pX87 *f, uint32_t src, uint32_t dst, uint32_t push, uin
   popped(f, pops);
   return 1;
 }
+
+/* An empty register leaves the flags as they were, and they are recorded again
+   as the word they stand for: the translator then knows the record is Explicit
+   after every FCOMI. */
+void x86p_jit_x87_compare_flags(X86pCpu *cpu, uint32_t index, uint32_t pops) {
+  x86p_flags_set_explicit(&cpu->flags, x86p_eflags(&cpu->flags));
+  x86p_x87_compare_flags_pop(&cpu->x87, &cpu->flags, (int)index, pops);
+}
+
+void x86p_jit_x87_load_f80(X86pX87 *f, const uint8_t *at) {
+  x86p_x87_push_raw(f, x86p_x87_reg_from_f80(at));
+}
+
+int x86p_jit_x87_occupied(X86pX87 *f) {
+  X86pX87Reg value;
+  return x86p_x87_get_raw(f, 0, &value);
+}
+
+void x86p_jit_x87_store_f80(X86pX87 *f, uint8_t *at, uint32_t pops) {
+  X86pX87Reg value;
+  if (!x86p_x87_get_raw(f, 0, &value)) {
+    return;
+  }
+  x86p_x87_reg_to_f80(value, at);
+  (void)popped(f, pops);
+}
