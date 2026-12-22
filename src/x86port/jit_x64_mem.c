@@ -274,10 +274,38 @@ void note_divide_fault(BlockCtx *c, X86pEmitSite site) {
   c->e->overflow = 1;
 }
 
+/* The operand as the host's own addressing, forming no address first: one
+   guest register and a displacement the edge guard covers, or a constant
+   address. Only where no access is checked; a mapping based below 2 GB adds
+   its base to the displacement, which must still fit. */
+static int emit_direct_operand(BlockCtx *c, const X86pOperand *o, int w, X86pHostMem *m) {
+  const MemPlan *plan = &c->plan;
+  const int64_t disp = (int32_t)o->disp;
+  if (!plan_is_guarded(plan, w) || o->index >= 0 || o->seg == (uint8_t)kX86pSegFs || o->seg == (uint8_t)kX86pSegGs) {
+    return 0;
+  }
+  if (o->base < 0) {
+    if (plan->host <= (uint64_t)INT32_MAX || disp < 0) {
+      return 0;
+    }
+    /* The base register alone, and the address its displacement. */
+    *m = host_operand(c, EA_REG);
+    m->indexed = 0u;
+    m->disp = (int32_t)disp;
+    return 1;
+  }
+  if (disp != 0 && ((disp < 0 ? -disp : disp) + w > (int64_t)plan->edge_guard ||
+                    (plan->host <= (uint64_t)INT32_MAX && (int64_t)plan->host + disp > INT32_MAX))) {
+    return 0;
+  }
+  *m = x86p_host_mem_offset(host_operand(c, gpr_source(c, o->base, EA_REG)), (int32_t)disp);
+  return 1;
+}
+
 X86pHostMem emit_mem_operand_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w) {
-  if (plan_is_guarded(&c->plan, w) && o->base >= 0 && o->index < 0 && o->disp == 0 && o->seg != (uint8_t)kX86pSegFs &&
-      o->seg != (uint8_t)kX86pSegGs) {
-    return host_operand(c, gpr_source(c, o->base, EA_REG));
+  X86pHostMem direct;
+  if (emit_direct_operand(c, o, w, &direct)) {
+    return direct;
   }
   emit_effective_address(c, o);
   emit_bounds_check(c, w, insn_eip);
@@ -289,6 +317,11 @@ X86pHostMem emit_mem_operand_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_
    byte past the mapping must be refused, and a check hard-coded to 4 would
    refuse a legal one-byte access at the last address instead. */
 void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w) {
+  X86pHostMem direct;
+  if (emit_direct_operand(c, o, w, &direct)) {
+    x86p_emit_lea64_m(c->e, HOSTPTR_REG, direct);
+    return;
+  }
   emit_effective_address(c, o);
   emit_bounds_check(c, w, insn_eip);
   emit_host_pointer(c);

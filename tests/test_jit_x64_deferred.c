@@ -24,6 +24,7 @@
  */
 #include "cpu.h"
 #include "exec.h"
+#include "jit_chain.h"
 #include "jit_x64.h"
 #include "jit_x64_harness.h"
 
@@ -48,12 +49,14 @@ static int g_failed;
 
 #if !defined(_WIN32)
 
+/* The accessible bytes, clear of the space's ends as an edge guard promises. */
+#define LOW_AT 0x10000u
 #define LOW_BYTES 0x10000u
-#define CODE_AT 0xE000u
-#define STACK_AT 0xD000u
-#define EBP_AT 0x8000u /* MOV and SSE memory operands: [EBP + 0..0x7F] */
-#define STRING_AT 0x9000u
-#define GUARD 0x10000u
+#define CODE_AT (LOW_AT + 0xE000u)
+#define STACK_AT (LOW_AT + 0xD000u)
+#define EBP_AT (LOW_AT + 0x8000u) /* MOV and SSE memory operands: [EBP - 0x80..0x7F] */
+#define STRING_AT (LOW_AT + 0x9000u)
+#define GUARD 0x10000u /* on both sides of the space */
 #define MAX_PROGRAM_INSNS 56u
 
 static uint8_t *g_space;
@@ -83,6 +86,10 @@ static void put(uint8_t *p, uint32_t *n, const uint8_t *bytes, uint32_t count) {
   *n += count;
 }
 
+/* How many forward branches the program may still hold: they do not end a
+   chaining translation's block (jit_x64_internal.h, SIDE EXITS). */
+static unsigned g_side_exits;
+
 /* One instruction or short group at p + *n; returns its instruction count. */
 static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
   static const uint8_t kAlu[] = {0x01u, 0x29u, 0x31u, 0x21u, 0x09u, 0x39u, 0x85u};
@@ -95,8 +102,21 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
   const uint8_t imm = (uint8_t)(r >> 24);
   const uint8_t rr = (uint8_t)(0xC0u | (s << 3) | d);
   const uint8_t xx = (uint8_t)(0xC0u | (xd << 3) | xs);
-  const uint8_t disp = (uint8_t)((r >> 32) & 0x70u);
+  const uint8_t disp = (uint8_t)((r >> 32) & 0xF0u);
   uint32_t k = *n;
+  if (g_side_exits != 0u && (r >> 60) < 3u) { /* CMP r32, r32 or nothing ; Jcc +disp */
+    unsigned count = 1u;
+    if ((r >> 48) & 1u) {
+      p[k++] = 0x39u;
+      p[k++] = rr;
+      count++;
+    }
+    g_side_exits--;
+    p[k++] = (uint8_t)(0x70u + ((r >> 49) & 15u));
+    p[k++] = (uint8_t)(((r >> 24) & 0x7Fu) | 1u); /* never the next instruction */
+    *n = k;
+    return count;
+  }
   switch ((r >> 40) % 51u) {
   case 0: /* MOV r32, imm32 */
     p[k++] = (uint8_t)(0xB8u + d);
@@ -143,8 +163,14 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
       p[k++] = (uint8_t)(0xC0u | (d << 3) | ((r >> 50) & 7u));
     }
     break;
-  case 10: /* MOV [EBP + disp8], r32 or MOV r32, [EBP + disp8] */
+  case 10: /* MOV [EBP + disp8], r32 or MOV r32, [EBP + disp8], or at a constant address */
     p[k++] = (r >> 48) & 1u ? 0x89u : 0x8Bu;
+    if ((r >> 49) & 1u) {
+      p[k++] = (uint8_t)(0x05u | (d << 3));
+      put_u32(p + k, EBP_AT + disp);
+      k += 4u;
+      break;
+    }
     p[k++] = (uint8_t)(0x45u | (d << 3));
     p[k++] = disp;
     break;
@@ -429,6 +455,13 @@ static X86pMem whole_space(uint32_t guard) {
   return mem;
 }
 
+/* The accessible bytes alone. */
+static void bound(X86pMem *mem) {
+  mem->host = g_space + LOW_AT;
+  mem->lo = LOW_AT;
+  mem->size = LOW_BYTES;
+}
+
 /* Generates a program at CODE_AT ending in one of three terminators; returns
    the instruction count the block must translate. */
 static unsigned program(uint64_t *s, unsigned round) {
@@ -459,6 +492,7 @@ static unsigned program(uint64_t *s, unsigned round) {
     }
     memcpy(g_space + len, "\x0F\x80\x10\x00\x00\x00", 6u);
     g_space[len + 1u] |= (uint8_t)((r >> 24) & 15u);
+    memcpy(g_space + len + 6u, "\x0F\x0F\xC0\x96", 4u);
     insns++;
     break;
   }
@@ -473,7 +507,10 @@ static void test_deferred_writes_match_the_interpreter(void) {
     return;
   }
   uint64_t s = 0xDEFE22EDull;
-  const X86pMem mem = whole_space(16u);
+  X86pMem mem = whole_space(16u);
+  X86pJitChain *chain = x86p_jit_chain_create(16u);
+  CHECK(chain != NULL);
+  unsigned taken = 0;
   unsigned long deferred = 0;
   unsigned retried = 0;
   for (unsigned round = 0; round < 4000u; round++) {
@@ -482,13 +519,17 @@ static void test_deferred_writes_match_the_interpreter(void) {
     X86pJitBlock blk;
     char reason[192] = {0};
     for (uint32_t i = 0; i < LOW_BYTES; i++) {
-      g_space[i] = (uint8_t)next(&s);
+      g_space[LOW_AT + i] = (uint8_t)next(&s);
     }
+    const int chained = chain && (round >> 1 & 1u);
+    g_side_exits = chained ? 6u : 0u;
     const unsigned insns = program(&s, round);
+    mem.edge_guard = round & 1u ? GUARD : 0u;
     seed(&ci, &s);
     cj = ci;
     g_checks++;
-    if (jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk ||
+    if (jit_x64_harness_translate_chained(
+            &mem, CODE_AT, code, 65536, chained ? chain : NULL, &blk, reason, sizeof reason) != kX86pJitOk ||
         blk.insns != insns) {
       g_failed++;
       printf("    FAIL round %u: %u of %u translated (%s, stopper %s)\n",
@@ -501,17 +542,37 @@ static void test_deferred_writes_match_the_interpreter(void) {
     }
     deferred += blk.deferred_writes;
     retried += blk.write_back_retried;
-    memcpy(g_before, g_space, LOW_BYTES);
+    memcpy(g_before, g_space + LOW_AT, LOW_BYTES);
     X86pStepStatus st = kX86pStepOk;
-    for (unsigned i = 0; i < insns && st == kX86pStepOk; i++) {
+    int left = 0; /* through a side exit, whose branch was taken */
+    for (unsigned i = 0; i < insns && st == kX86pStepOk && !left; i++) {
+      const uint32_t at = ci.eip;
+      const uint32_t next_at = at + ((g_space[at] & 0xF0u) == 0x70u ? 2u : 6u);
+      const int branch =
+          (g_space[at] & 0xF0u) == 0x70u || (g_space[at] == 0x0Fu && (g_space[at + 1u] & 0xF0u) == 0x80u);
       st = x86p_step(&ci, &mem, NULL);
+      left = branch && ci.eip != next_at;
     }
-    memcpy(g_interp, g_space, LOW_BYTES);
-    memcpy(g_space, g_before, LOW_BYTES);
+    taken += (unsigned)left;
+    memcpy(g_interp, g_space + LOW_AT, LOW_BYTES);
+    memcpy(g_space + LOW_AT, g_before, LOW_BYTES);
+    if (chained) {
+      x86p_jit_chain_place(chain, 0u, blk.entry);
+      x86p_jit_chain_run(chain)->budget = 100u;
+      x86p_jit_chain_run(chain)->last = CODE_AT;
+    }
     const X86pJitExit got = x86p_jit_enter(&blk, &cj);
-    const X86pJitExit want = round % 3u == 0u ? kX86pJitExitUnsupported : kX86pJitExitBlockEnd;
+    if (chained) {
+      CHECK(x86p_jit_chain_run(chain)->budget == 100u); /* no exit was linked: none was a transfer */
+      CHECK(x86p_jit_chain_run(chain)->last == CODE_AT);
+      x86p_jit_chain_reset(chain);
+    }
+    /* Past a closing Jcc that was a side exit too, the block stops at the marker behind it. */
+    const X86pJitExit want = !left && (round % 3u == 0u || (round % 3u == 2u && g_side_exits != 0u))
+                                 ? kX86pJitExitUnsupported
+                                 : kX86pJitExitBlockEnd;
     g_checks++;
-    if (st != kX86pStepOk || got != want || !same(&ci, &cj) || memcmp(g_interp, g_space, LOW_BYTES) != 0) {
+    if (st != kX86pStepOk || got != want || !same(&ci, &cj) || memcmp(g_interp, g_space + LOW_AT, LOW_BYTES) != 0) {
       g_failed++;
       printf("    FAIL round %u: %u instructions, interp %d, jit exit %d\n", round, insns, (int)st, (int)got);
     }
@@ -519,6 +580,9 @@ static void test_deferred_writes_match_the_interpreter(void) {
   printf("    %lu register write(s) deferred, %u block(s) retranslated by the fail-safe\n", deferred, retried);
   CHECK(deferred > 4000u);
   CHECK(retried == 0u);
+  printf("    %u program(s) left through a side exit\n", taken);
+  CHECK(taken > 200u);
+  x86p_jit_chain_destroy(chain);
   jit_x64_harness_code_free(code, 65536);
 }
 
@@ -561,7 +625,7 @@ static void test_fault_delivering_mappings_store_every_write(void) {
   mem = whole_space(8u); /* narrower than a sixteen-byte access */
   CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
   CHECK(blk.deferred_writes == 0u);
-  mem.size = LOW_BYTES;
+  bound(&mem);
   mem.guard_above = 16u;
   CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
   CHECK(blk.deferred_writes == 0u);
@@ -587,7 +651,7 @@ static void test_flag_records_die_across_memory_moves(void) {
   for (int bounded = 0; bounded < 2; bounded++) {
     X86pMem mem = whole_space(16u);
     if (bounded) {
-      mem.size = LOW_BYTES;
+      bound(&mem);
     }
     X86pJitBlock blk;
     char reason[192] = {0};
@@ -661,15 +725,46 @@ static void test_a_branch_after_its_compare_reads_no_record(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/* An edge guard leaves a displacement it covers, with the access's width, to
+   the host's addressing: one instruction fewer than the sum formed first. A
+   constant address below 2 GB needs no guard. */
+static void test_an_edge_guard_folds_displacements(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  static const uint32_t kDisps[] = {0x10u, GUARD - 4u, GUARD - 3u, 4u - GUARD, 3u - GUARD, 0x7FFFFFF0u};
+  static const int kFolds[] = {1, 1, 0, 1, 0, 0};
+  for (size_t i = 0; i < sizeof kFolds / sizeof kFolds[0]; i++) {
+    uint8_t *p = g_space + CODE_AT;
+    p[0] = 0x8Bu; /* MOV EAX, [EBX + disp32] */
+    p[1] = 0x83u;
+    put_u32(p + 2u, kDisps[i]);
+    memcpy(p + 6u, "\x0F\x0F\xC0\x96", 4u);
+    size_t bytes[2] = {0u, 0u};
+    for (int guarded = 0; guarded < 2; guarded++) {
+      X86pMem mem = whole_space(GUARD);
+      mem.edge_guard = guarded ? GUARD : 0u;
+      X86pJitBlock blk;
+      char reason[192] = {0};
+      CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+      bytes[guarded] = blk.host_bytes;
+    }
+    CHECK((bytes[1] < bytes[0]) == kFolds[i]);
+  }
+  jit_x64_harness_code_free(code, 65536);
+}
+
 int main(void) {
-  const size_t span = (size_t)UINT32_MAX + 1u + GUARD;
+  const size_t span = (size_t)UINT32_MAX + 1u + 2u * GUARD;
   void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (space == MAP_FAILED) {
     printf("SKIP: no 4 GB reservation on this host\n");
     return 77;
   }
-  g_space = space;
-  if (mprotect(g_space, LOW_BYTES, PROT_READ | PROT_WRITE) != 0) {
+  g_space = (uint8_t *)space + GUARD;
+  if (mprotect(g_space + LOW_AT, LOW_BYTES, PROT_READ | PROT_WRITE) != 0) {
     printf("FATAL: mprotect\n");
     return 1;
   }
@@ -683,6 +778,8 @@ int main(void) {
   test_shifts_and_proven_conditions_defer();
   printf("test_a_branch_after_its_compare_reads_no_record\n");
   test_a_branch_after_its_compare_reads_no_record();
+  printf("test_an_edge_guard_folds_displacements\n");
+  test_an_edge_guard_folds_displacements();
   munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

@@ -694,6 +694,13 @@ void x86p_emit_dec_m64(X86pEmit *e, X86pHostReg base, int32_t disp) {
   modrm_mem(e, (X86pHostReg)1, base, disp);
 }
 
+void x86p_emit_inc_m64(X86pEmit *e, X86pHostReg base, int32_t disp) {
+  /* REX.W FF /0 */
+  rex(e, 1, kX64Rax, base);
+  put(e, 0xFFu);
+  modrm_mem(e, (X86pHostReg)0, base, disp);
+}
+
 void x86p_emit_jmp_m64(X86pEmit *e, X86pHostReg base, int32_t disp) {
   /* FF /4, already 64-bit in long mode; REX only for a high base. */
   rex(e, 0, kX64Rax, base);

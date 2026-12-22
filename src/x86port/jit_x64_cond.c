@@ -46,6 +46,7 @@
 #include "jit_x64_internal.h"
 
 #include <stddef.h>
+#include <string.h>
 
 /* How a condition is read after one recorded kind. */
 typedef enum CondLowering {
@@ -278,6 +279,25 @@ void x86p_x64_emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fall
     return;
   }
   emit_two_way_exit(c, target, fallthrough);
+}
+
+void x86p_x64_emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w) {
+  SideExit *side = &c->side_exits[c->nside_exits++];
+  unsigned host_cond = cond;
+  c->conds++;
+  /* Under THE PROOF nothing is out of line either way; a guard's helper side
+     stays in place, since the block goes on. */
+  if (emit_condition_value(c, cond, last_kind, last_w, x86p_x64_cond_is_proven(c, cond, last_kind, last_w)) !=
+      kCondOnHostFlags) {
+    x86p_emit_test_r32_r32(c->e, kX64Rax, kX64Rax);
+    host_cond = (unsigned)kX86pCondNZ;
+  }
+  side->at = x86p_emit_jcc_rel32(c->e, host_cond);
+  side->target = target;
+  side->gpr_dirty = c->gpr_dirty;
+  side->xmm_dirty = c->xmm_dirty;
+  memcpy(side->gpr_slot, c->gpr_slot, sizeof side->gpr_slot);
+  memcpy(side->xmm_slot, c->xmm_slot, sizeof side->xmm_slot);
 }
 
 /* SETcc materialises the canonical condition evaluator's 0/1 result without

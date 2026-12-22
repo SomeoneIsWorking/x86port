@@ -617,6 +617,9 @@ static void *translate_at(X86pJitEngine *e,
     return NULL;
   }
   exec = blk.entry;
+  if (e->links) {
+    x86p_jit_chain_place(e->links, claimed, exec);
+  }
 
   if (!jc_block_insert(e->cache, eip, exec, blk.guest_len)) {
     /* The table is full. Flushing invalidates the block just written, so the
@@ -694,8 +697,9 @@ static void link_pending(X86pJitEngine *e, const ChainPending *pending, uint32_t
       pending->slot > x86p_jit_chain_claimed(e->links)) {
     return;
   }
-  x86p_jit_chain_link(e->links, (int64_t)pending->slot - 1, guest, (uint8_t *)host + e->chain_entry);
-  e->stats.chain_links++;
+  if (x86p_jit_chain_link(e->links, (int64_t)pending->slot - 1, guest, (uint8_t *)host + e->chain_entry)) {
+    e->stats.chain_links++;
+  }
 }
 
 int x86p_jit_engine_set_host_state(X86pJitEngine *e, uint32_t state, char *reason, unsigned reason_len) {
@@ -757,7 +761,8 @@ engine_run(X86pJitEngine *e, X86pCpu *cpu, void *run_user, uint64_t max_steps, c
   const uint32_t stop = contract ? e->run_stop(run_user) : 0u;
   /* A transfer skips what a dispatched entry does, so it is allowed only where
      that is nothing: under the contract, with no per-entry diagnostic armed. */
-  const int linking = contract && e->links && !e->profile && !e->chain && e->watch_left == 0u;
+  const int linking =
+      contract && e->links && !e->profile && !e->chain && e->watch_left == 0u && x86p_jit_chain_refuse(e->links, stop);
   X86pJitChainRun *const chain_run = e->links ? x86p_jit_chain_run(e->links) : NULL;
   ChainPending pending = {0u, 0u};
 

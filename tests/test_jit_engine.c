@@ -1164,6 +1164,15 @@ static void test_a_chained_cycle_keeps_the_budget_the_stop_and_invalidation(void
   cpu.eip = GUEST_BASE;
   CHECK(x86p_jit_engine_run(eng, &cpu, &stop_at_second, 1000u, reason, sizeof reason) == kX86pRunIntercept);
   CHECK(cpu.eip == stop_at_second);
+
+  /* Nor does a run between two such stops link it again. */
+  policy.take = 0u;
+  cpu.eip = GUEST_BASE;
+  CHECK(x86p_jit_engine_run(eng, &cpu, &no_stop, 100u, reason, sizeof reason) == kX86pRunBudget);
+  policy.take = stop_at_second;
+  cpu.eip = GUEST_BASE;
+  CHECK(x86p_jit_engine_run(eng, &cpu, &stop_at_second, 1000u, reason, sizeof reason) == kX86pRunIntercept);
+  CHECK(cpu.eip == stop_at_second);
   policy.take = 0u;
 
   /* The second block now leaves for the spin. A link still naming its old

@@ -722,6 +722,21 @@ X86pJitStatus x86p_jit_translate(const X86pMem *mem,
   return x86p_jit_translate_bounded(mem, eip, code, code_cap, NULL, out, reason, reason_len);
 }
 
+/* What the side exits so far take after the block's own exits. */
+static size_t side_tail_bytes(const BlockCtx *c) {
+  return c->nside_exits * side_exit_bytes();
+}
+
+/* Whether `insn` leaves through a side exit (jit_x64_internal.h, SIDE EXITS):
+   there must be room for its own and still for a whole block end. */
+static int is_side_exit(const BlockCtx *c, const X86pInsn *insn, size_t flush_bytes, size_t code_cap) {
+  return c->chain && insn->op == (uint8_t)kX86pInsnJcc && (int32_t)insn->operand[0].imm >= 0 &&
+         c->nside_exits < MAX_SIDE_EXITS &&
+         c->e->len + c->fault_tail_bytes + side_tail_bytes(c) + side_exit_bytes() + WORST_CASE_INSN_BYTES +
+                 EPILOGUE_BYTES + flush_bytes + X87_FLUSH_BYTES <=
+             code_cap;
+}
+
 /* x86p_jit_translate_bounded, with deferred write-back where `allow_lazy`
    and the mapping kind allow it (jit_x64_internal.h). Sets *retry and stops
    when the fail-safe finds a register left dirty across a call or a join. */
@@ -770,6 +785,7 @@ static X86pJitStatus translate(const X86pMem *mem,
   ctx.e = &e;
   ctx.mem = mem;
   ctx.host_state = x86p_jit_host_state();
+  ctx.eip = eip;
   ctx.chain = env && x86p_jit_chain_slots_per_block() != 0u ? env->chain : NULL;
   /* A leaf returns into the block through a chained exit, so only a chaining
      translation calls one. */
@@ -783,6 +799,7 @@ static X86pJitStatus translate(const X86pMem *mem,
   ctx.plan.lo = mem->lo;
   ctx.plan.size = mem->size;
   ctx.plan.guard_above = mem->guard_above;
+  ctx.plan.edge_guard = mem->edge_guard;
   ctx.lazy = allow_lazy && plan_defers_writes(&ctx.plan);
   /* The write-back before an observation point, which no instruction pays. */
   const size_t flush_bytes = ctx.lazy ? gpr_write_back_bytes() : 0u;
@@ -812,7 +829,7 @@ static X86pJitStatus translate(const X86pMem *mem,
     gpr_check(&ctx); /* the checked build's, charged to no instruction */
     insn_start = e.len;
     tail_mark = ctx.fault_tail_bytes;
-    if (e.len + ctx.fault_tail_bytes + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + flush_bytes +
+    if (e.len + ctx.fault_tail_bytes + side_tail_bytes(&ctx) + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + flush_bytes +
             (count ? X87_FLUSH_BYTES : 0u) >
         code_cap) {
       break;
@@ -868,7 +885,9 @@ static X86pJitStatus translate(const X86pMem *mem,
     /* Anything but a deferring instruction is an observation point, and so
        is a mirror flush, which calls. */
     ctx.lazy_insn = ctx.lazy && insn_defers_writes(&ctx, &insn, last_kind, last_w);
-    if (!ctx.lazy_insn || (!x87_insn_keeps_mirror(&insn) && x87_track_word(&ctx))) {
+    const int side_exit = is_side_exit(&ctx, &insn, flush_bytes, code_cap);
+    const int sinks_writes = side_exit && x86p_x64_cond_is_proven(&ctx, insn.cond, last_kind, last_w);
+    if (!(ctx.lazy_insn || sinks_writes) || (!x87_insn_keeps_mirror(&insn) && x87_track_word(&ctx))) {
       gpr_write_back(&ctx);
     }
     x87_cache_before(&ctx, &insn, x87_insn_keeps_mirror(&insn));
@@ -902,6 +921,12 @@ static X86pJitStatus translate(const X86pMem *mem,
          32 bits exactly as the guest's does. */
       uint32_t next = pc + insn.length;
       uint32_t target = next + insn.operand[0].imm;
+      if (side_exit) {
+        x86p_x64_emit_jcc_side(&ctx, insn.cond, target, last_kind, last_w);
+        pc = next;
+        count++;
+        continue;
+      }
       if (insn.op == (uint8_t)kX86pInsnJmp) {
         emit_exit(&ctx, target);
       } else if (insn.op != kX86pInsnJcc) {
@@ -922,7 +947,8 @@ static X86pJitStatus translate(const X86pMem *mem,
                                        boundary_user,
                                        count,
                                        MAX_INSNS,
-                                       e.len + ctx.fault_tail_bytes + flush_bytes + X87_FLUSH_BYTES,
+                                       e.len + ctx.fault_tail_bytes + side_tail_bytes(&ctx) + flush_bytes +
+                                           X87_FLUSH_BYTES,
                                        code_cap,
                                        can_emit,
                                        plan_defers_writes(&ctx.plan)};
@@ -1187,6 +1213,7 @@ static X86pJitStatus translate(const X86pMem *mem,
   }
 
   x86p_x64_emit_cond_slow_path(&ctx);
+  emit_side_exits(&ctx);
 
   /*
    * The shared fault stub, AFTER the normal return so it is never fallen into.
@@ -1232,13 +1259,13 @@ static X86pJitStatus translate(const X86pMem *mem,
   }
   emit_tail_routines(&ctx);
 
-  if (e.len - tail_start > EPILOGUE_BYTES + ctx.fault_tail_bytes) {
+  if (e.len - tail_start > EPILOGUE_BYTES + ctx.fault_tail_bytes + side_tail_bytes(&ctx)) {
     say(reason,
         reason_len,
         "internal: the tail of the block at %08X emitted %zu bytes, past the %zu-byte budget",
         eip,
         e.len - tail_start,
-        (size_t)EPILOGUE_BYTES + ctx.fault_tail_bytes);
+        (size_t)EPILOGUE_BYTES + ctx.fault_tail_bytes + side_tail_bytes(&ctx));
     return kX86pJitOutOfSpace;
   }
 

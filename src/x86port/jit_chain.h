@@ -23,6 +23,16 @@
  * lost: the header records how many transfers were made and the last address
  * entered.
  *
+ * A STOP ADDRESS IS NEVER LINKED. Every address a run has named as its stop is
+ * recorded (x86p_jit_chain_refuse), any slot already naming it is unlinked, and
+ * no slot is linked to it again. So a linked slot never leads to the stop, and
+ * an exit that only ever leaves for one address need not compare it.
+ *
+ * AN EXIT WITH ONE TARGET need not compare its slot's address either: whether it
+ * is linked is the one question, and an unlinked slot answers it by naming the
+ * exit's own way out as `host` (x86p_jit_chain_set_miss). A backend that does
+ * not register one keeps the compare.
+ *
  * WHAT RETIRES A LINK. A slot is plain data in this module's memory, not a
  * patched instruction, so unlinking never writes code: invalidating any guest
  * range unlinks every slot, and a flush of the code arena also returns every
@@ -45,7 +55,8 @@ extern "C" {
 /* One exit site's inline cache. */
 typedef struct X86pJitChainSlot {
   uint64_t guest; /* the EIP this exit last left for, or X86P_JIT_CHAIN_UNLINKED */
-  void *host;     /* that block's chain entry: its exec address past the prologue */
+  void *host;     /* that block's chain entry: its exec address past the prologue; `miss` while unlinked */
+  void *miss;     /* the exit's own path back to the dispatcher, or NULL */
 } X86pJitChainSlot;
 
 /* What one call into translated code may do, and what it did. The dispatcher
@@ -106,8 +117,19 @@ size_t x86p_jit_chain_capacity(const X86pJitChain *chain);
 uintptr_t x86p_jit_chain_base(const X86pJitChain *chain);
 int32_t x86p_jit_chain_slot_disp(const X86pJitChain *chain, int64_t slot);
 
-/* Record that exit `slot` reaches `guest` through `host`. */
-void x86p_jit_chain_link(X86pJitChain *chain, int64_t slot, uint32_t guest, void *host);
+/* Record that exit `slot` reaches `guest` through `host`; 0, linking nothing,
+   for a refused address. */
+int x86p_jit_chain_link(X86pJitChain *chain, int64_t slot, uint32_t guest, void *host);
+
+/* No slot leads to `guest` from now on. 0 when it cannot be recorded, and then
+   the caller must not enter chained code. */
+int x86p_jit_chain_refuse(X86pJitChain *chain, uint32_t guest);
+
+/* The exit of `slot` finds its miss path `offset` bytes into its block; once
+   the block has its exec address, x86p_jit_chain_place resolves that for every
+   slot claimed since `claimed`. */
+void x86p_jit_chain_set_miss(X86pJitChain *chain, int64_t slot, size_t offset);
+void x86p_jit_chain_place(X86pJitChain *chain, size_t claimed, void *exec);
 const X86pJitChainSlot *x86p_jit_chain_slot(const X86pJitChain *chain, int64_t slot);
 
 /* Every slot unlinked, still claimed: guest code changed. */

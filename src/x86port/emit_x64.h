@@ -456,8 +456,9 @@ void x86p_emit_ret(X86pEmit *e);
    and fails once the code arena moves. */
 void x86p_emit_call_r64(X86pEmit *e, X86pHostReg target);
 
-/* dec qword [base + disp]: a counter in memory, stepped without a register. */
+/* dec and inc qword [base + disp]: a counter in memory, stepped without a register. */
 void x86p_emit_dec_m64(X86pEmit *e, X86pHostReg base, int32_t disp);
+void x86p_emit_inc_m64(X86pEmit *e, X86pHostReg base, int32_t disp);
 
 /* jmp qword [base + disp]: to a host address held in memory. */
 void x86p_emit_jmp_m64(X86pEmit *e, X86pHostReg base, int32_t disp);

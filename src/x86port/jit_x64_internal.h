@@ -107,7 +107,7 @@
  * ALU forms, a shift by a constant, INC, DEC, NEG and NOT where the carry-in
  * is inline, SETcc and CMOVcc where the condition is read inline off a
  * proven flag kind, and the SIMD forms emit_simd_bits lowers but EMMS. Any
- * other instruction is an observation point: gpr_write_back runs before it, so it and anything it
+ * other instruction but a side exit's Jcc is an observation point: gpr_write_back runs before it, so it and anything it
  * calls find X86pCpu exact. The block end writes back before its exit; a
  * branch is an observation point itself. A lowering that reads a register's
  * X86pCpu slot (MOVD, MOVQ, the scalar conversions, a MOVSS, MOVLPS or MOVHPS
@@ -157,6 +157,7 @@ typedef struct MemPlan {
   uint32_t lo;
   uint32_t size;
   uint32_t guard_above; /* X86pMem.guard_above */
+  uint32_t edge_guard;  /* X86pMem.edge_guard */
 } MemPlan;
 
 /* The translator's record of the guest x87 stack (jit_x64_x87_mirror.h). A
@@ -172,6 +173,28 @@ typedef struct X87Track {
   unsigned mem_known; /* the registers whose stored tag is proven, */
   unsigned mem_full;  /* and those tags */
 } X87Track;
+
+/*
+ * SIDE EXITS. In a chaining translation a forward Jcc does not end its block:
+ * the taken side leaves through an exit of its own, emitted after the block's
+ * last one, and the block goes on with the instruction after the branch, its
+ * registers where they are. Forward, because a backward branch is most often a
+ * loop's and taken: the code after it would be translated for one run in many.
+ *
+ * The branch is an observation point only where it is taken, so a condition
+ * read inline off a proven kind defers no write-back to it: the side exit
+ * stores the registers that were dirty at the branch, and the block goes on
+ * with them dirty.
+ */
+#define MAX_SIDE_EXITS 6u
+typedef struct SideExit {
+  X86pEmitSite at;
+  uint32_t target;
+  unsigned gpr_dirty; /* the write-back it owes, and the slots it is made from */
+  unsigned xmm_dirty;
+  uint8_t gpr_slot[8];
+  uint8_t xmm_slot[8];
+} SideExit;
 
 /*
  * Per-block emission state. The fault sites are collected rather than bound as
@@ -215,6 +238,8 @@ typedef struct BlockCtx {
   unsigned nx87_settles;
   X86pEmitSite x87_leaves[MAX_INSNS];
   unsigned nx87_leaves;
+  /* The block's own guest address. */
+  uint32_t eip;
   /* The guest address after the instruction being emitted. */
   uint32_t next_eip;
   /* The guest register cache (jit_x64_gpr.h): the cache slot + 1 each guest
@@ -272,6 +297,8 @@ typedef struct BlockCtx {
      x86p_cond out of line, after the block's exits, and jumps back. A Jcc ends
      its block, so there is at most one, and X86P_JIT_EPILOGUE_BYTES holds it. */
   int has_cond_slow;
+  SideExit side_exits[MAX_SIDE_EXITS];
+  unsigned nside_exits;
   X86pEmitSite cond_slow_guard;
   size_t cond_slow_resume;
   uint8_t cond_slow_cond;
@@ -295,6 +322,13 @@ static inline int host_flags_held(const BlockCtx *c) {
   return c->host_flags_at == c->e->len;
 }
 
+/* Leave for `target` where the guest condition holds, through a side exit, and
+   go on; and the side exits, after the block's own, with the most bytes one
+   takes. */
+void x86p_x64_emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w);
+void emit_side_exits(BlockCtx *c);
+size_t side_exit_bytes(void);
+
 /* Emit the out-of-line x86p_cond path recorded in `c`, if any; after the
    exits. */
 void x86p_x64_emit_cond_slow_path(BlockCtx *c);
@@ -313,7 +347,8 @@ void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, in
  * first: a high mapping's operand is [MEMBASE_REG + offset], a low one's
  * [offset + base], an identity one's [offset]. In a guarded whole-space
  * mapping, a guest address that is one cached register is the offset
- * itself, with nothing copied.
+ * itself, with nothing copied, and a constant address or, with an edge guard
+ * (X86pMem.edge_guard), a register's small displacement is the operand's own.
  *
  * The operand names EA_REG, ADDR_TMP, MEMBASE_REG or a guest register's
  * cache register: it is good until one of those is written, or a call, so a

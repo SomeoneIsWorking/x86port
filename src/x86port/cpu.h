@@ -189,6 +189,16 @@ typedef struct X86pMem {
    * delivers every fault to the guest with exact state.
    */
   uint32_t guard_above;
+  /*
+   * With guard_above on such a whole-space mapping, also: no access ever
+   * succeeds within this many bytes of either end of the space, on either side
+   * of it. The guest's own first and last bytes are never made accessible, and
+   * the host's before `host` and past host + 2^32 are guards like guard_above's.
+   * An address whose 32-bit sum wraps by less than this then faults whether it
+   * wraps or not, so the x64 JIT leaves `[reg + disp]` to the host's own 64-bit
+   * addressing. 0 promises nothing and wraps every sum exactly.
+   */
+  uint32_t edge_guard;
 } X86pMem;
 
 /* Resolve an entire nonempty guest span to contiguous host bytes, or return 0

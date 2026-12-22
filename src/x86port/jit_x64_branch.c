@@ -9,6 +9,7 @@
 #include "jit_x64_x87_inline.h"
 
 #include <stddef.h>
+#include <string.h>
 void emit_epilogue(X86pEmit *e, uint32_t next_eip, X86pJitExit exit) {
   x86p_emit_store32_imm(e, CPU_REG, (int32_t)offsetof(X86pCpu, eip), next_eip);
   x86p_emit_mov_r32_imm32(e, kX64Rax, (uint32_t)exit);
@@ -38,18 +39,44 @@ static void emit_transfer_checks(X86pEmit *e, X86pEmitSite leave[2]) {
 }
 
 /*
+ * The exit to one constant guest address through slot `slot`. Its slot is
+ * linked to that address or not at all, and never to a run's stop
+ * (jit_chain.h), so the budget is the one thing asked before the jump, which an
+ * unlinked slot aims at `miss`: the transfer it counted is taken back, and
+ * the exit returns naming its slot.
+ */
+static void emit_direct_exit(BlockCtx *c, int64_t slot, uint32_t next_eip) {
+  X86pEmit *e = c->e;
+  const int32_t budget = (int32_t)offsetof(X86pJitChainRun, budget);
+  const int32_t last = (int32_t)offsetof(X86pJitChainRun, last);
+  X86pEmitSite spent;
+
+  x86p_emit_mov_r64_imm64(e, kX64Rcx, (uint64_t)x86p_jit_chain_base(c->chain));
+  x86p_emit_dec_m64(e, kX64Rcx, budget);
+  spent = x86p_emit_jcc_rel32(e, kX86pCondZ);
+  x86p_emit_store32_imm(e, kX64Rcx, last, next_eip);
+  x86p_emit_jmp_m64(e, kX64Rcx, x86p_jit_chain_slot_disp(c->chain, slot) + (int32_t)offsetof(X86pJitChainSlot, host));
+  x86p_jit_chain_set_miss(c->chain, slot, x86p_emit_here(e));
+  x86p_emit_inc_m64(e, kX64Rcx, budget);
+  x86p_emit_store32_imm(e, kX64Rcx, last, c->eip);
+  x86p_emit_bind(e, spent);
+  x86p_emit_store32_imm(e, kX64Rcx, (int32_t)offsetof(X86pJitChainRun, pending), (uint32_t)slot + 1u);
+  emit_epilogue(e, next_eip, kX86pJitExitBlockEnd);
+}
+
+/*
  * The exit to the guest EIP in EAX (zero-extended), through slot `slot` of the
- * block's chain: RCX holds the run header, which the slots follow.
+ * block's chain, for an exit whose target varies: RCX holds the run header, which the slots follow.
  *
  *   linked, and not the run's stop, and budget left -> jmp [slot.host]
- *   another address, `probe`, with a front array   -> the block's probe
+ *   another address, with a front array            -> the block's probe
  *   otherwise                                      -> return, naming the slot
  *
- * Only an exit whose target varies probes: a direct exit's slot is linked
- * once and then always names its one target, and a probe per block was 30%
- * more translated code on the Dead Zone route.
+ * Only this exit probes: a direct exit's slot is linked once and then always
+ * names its one target, and a probe per block was 30% more translated code on
+ * the Dead Zone route.
  */
-static void emit_chained_exit(BlockCtx *c, int64_t slot, int probe) {
+static void emit_chained_exit(BlockCtx *c, int64_t slot) {
   X86pEmit *e = c->e;
   const int32_t disp = x86p_jit_chain_slot_disp(c->chain, slot);
   const int32_t pending = (int32_t)offsetof(X86pJitChainRun, pending);
@@ -61,7 +88,7 @@ static void emit_chained_exit(BlockCtx *c, int64_t slot, int probe) {
   miss = x86p_emit_jcc_rel32(e, kX86pCondNZ);
   emit_transfer_checks(e, leave);
   x86p_emit_jmp_m64(e, kX64Rcx, disp + (int32_t)offsetof(X86pJitChainSlot, host));
-  if (probe && x86p_jit_chain_front(c->chain)) {
+  if (x86p_jit_chain_front(c->chain)) {
     x86p_emit_bind(e, miss);
     x86p_emit_store32_imm(e, kX64Rcx, pending, (uint32_t)slot + 1u);
     if (c->nchain_probes >= sizeof c->chain_probes / sizeof c->chain_probes[0]) {
@@ -127,31 +154,33 @@ void emit_tail_routines(BlockCtx *c) {
   x87_cache_emit_routines(c);
 }
 
-static void emit_slot_exit(BlockCtx *c, X86pHostReg eip_reg, int probe) {
+/* A slot for one exit of the block, or -1 for an exit that only returns. */
+static int64_t claim_exit(BlockCtx *c) {
   const int64_t slot = c->chain ? x86p_jit_chain_claim(c->chain) : -1;
-  if (slot < 0) {
-    c->chain_exits_unslotted += c->chain != NULL;
-    emit_epilogue_from(c->e, eip_reg, kX86pJitExitBlockEnd);
-    return;
-  }
-  c->chain_exits++;
-  if (eip_reg != kX64Rax) {
-    x86p_emit_mov_r32_r32(c->e, kX64Rax, eip_reg);
-  }
-  emit_chained_exit(c, slot, probe);
+  c->chain_exits += slot >= 0;
+  c->chain_exits_unslotted += c->chain != NULL && slot < 0;
+  return slot;
 }
 
 void emit_exit_from(BlockCtx *c, X86pHostReg eip_reg) {
-  emit_slot_exit(c, eip_reg, 1);
+  const int64_t slot = claim_exit(c);
+  if (slot < 0) {
+    emit_epilogue_from(c->e, eip_reg, kX86pJitExitBlockEnd);
+    return;
+  }
+  if (eip_reg != kX64Rax) {
+    x86p_emit_mov_r32_r32(c->e, kX64Rax, eip_reg);
+  }
+  emit_chained_exit(c, slot);
 }
 
 void emit_exit(BlockCtx *c, uint32_t next_eip) {
-  if (!c->chain) {
+  const int64_t slot = claim_exit(c);
+  if (slot < 0) {
     emit_epilogue(c->e, next_eip, kX86pJitExitBlockEnd);
     return;
   }
-  x86p_emit_mov_r32_imm32(c->e, kX64Rax, next_eip);
-  emit_slot_exit(c, kX64Rax, 0);
+  emit_direct_exit(c, slot, next_eip);
 }
 
 void emit_block_end(BlockCtx *c, uint32_t next_eip, X86pJitExit exit) {
@@ -162,9 +191,32 @@ void emit_block_end(BlockCtx *c, uint32_t next_eip, X86pJitExit exit) {
   }
 }
 
-/* A block ends at its first conditional branch: two exits. */
+size_t side_exit_bytes(void) {
+  return 96u + gpr_write_back_bytes();
+}
+
+void emit_side_exits(BlockCtx *c) {
+  for (unsigned i = 0; i < c->nside_exits; i++) {
+    const SideExit *side = &c->side_exits[i];
+    const size_t start = c->e->len;
+    x86p_emit_bind(c->e, side->at);
+    /* The register cache as the branch left it; clean registers are of no use here. */
+    memcpy(c->gpr_slot, side->gpr_slot, sizeof c->gpr_slot);
+    memcpy(c->xmm_slot, side->xmm_slot, sizeof c->xmm_slot);
+    c->gpr_live = c->gpr_dirty = side->gpr_dirty;
+    c->xmm_live = c->xmm_dirty = side->xmm_dirty;
+    c->gpr_epoch = block_flow_epoch(c->e);
+    gpr_write_back(c);
+    emit_exit(c, side->target);
+    if (c->e->len - start > side_exit_bytes()) {
+      c->e->overflow = 1; /* past what the translator reserved: refuse the block */
+    }
+  }
+}
+
+/* The two of the block's last branch, and its side exits. */
 unsigned x86p_jit_chain_slots_per_block(void) {
-  return 2u;
+  return 2u + MAX_SIDE_EXITS;
 }
 
 /* A transfer is a jump, in the frame the dispatcher's call made. */

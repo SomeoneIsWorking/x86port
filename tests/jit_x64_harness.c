@@ -188,8 +188,20 @@ X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
                                         X86pJitBlock *block,
                                         char *reason,
                                         unsigned reason_len) {
+  return jit_x64_harness_translate_chained(mem, eip, code, code_cap, NULL, block, reason, reason_len);
+}
+
+X86pJitStatus jit_x64_harness_translate_chained(const X86pMem *mem,
+                                                uint32_t eip,
+                                                void *code,
+                                                size_t code_cap,
+                                                X86pJitChain *chain,
+                                                X86pJitBlock *block,
+                                                char *reason,
+                                                unsigned reason_len) {
   X86pJitTranslateEnv env;
   memset(&env, 0, sizeof env);
+  env.chain = chain;
   env.x87_double = g_x87_double;
   return translate_bounded(mem, eip, code, code_cap, &env, block, reason, reason_len);
 }

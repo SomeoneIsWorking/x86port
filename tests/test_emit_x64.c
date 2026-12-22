@@ -1016,6 +1016,16 @@ static void test_memory_counter_and_jump(void) {
   }
 
   x86p_emit_init(&e, buf, sizeof buf);
+  x86p_emit_inc_m64(&e, kX64Rcx, 0x1230);
+  d = emit_and_decode(&e);
+  if (d.ok) {
+    CHECK(d.insn.mnemonic == ZYDIS_MNEMONIC_INC);
+    CHECK(d.ops[0].size == 64);
+    CHECK(reg_id(d.ops[0].mem.base) == kX64Rcx);
+    CHECK((int32_t)d.ops[0].mem.disp.value == 0x1230);
+  }
+
+  x86p_emit_init(&e, buf, sizeof buf);
   x86p_emit_alu_r64_mem(&e, kX64Cmp, kX64Rax, kX64Rcx, 0x40);
   d = emit_and_decode(&e);
   if (d.ok) {

@@ -46,6 +46,16 @@ X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
                                         char *reason,
                                         unsigned reason_len);
 
+/* The same with the engine's chain, as an engine translates; NULL is the form above. */
+X86pJitStatus jit_x64_harness_translate_chained(const X86pMem *mem,
+                                                uint32_t eip,
+                                                void *code,
+                                                size_t code_cap,
+                                                X86pJitChain *chain,
+                                                X86pJitBlock *block,
+                                                char *reason,
+                                                unsigned reason_len);
+
 /*
  * `exit`, what the block `first` translated at `start` returned with, or what
  * the rest of it does. A guard on the x87 stack that fails runs its
