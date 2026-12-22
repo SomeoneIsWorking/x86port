@@ -16,6 +16,7 @@
 
 #include "cpu.h"
 #include "emit_x64.h"
+#include "jit_x64_gpr.h"
 #include "x87.h"
 
 #include <stddef.h>
@@ -147,6 +148,27 @@ void emit_x87_constant(BlockCtx *c, const X86pInsn *insn) {
   x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG1, insn->x87);
   x87_call(c->e, (const void *)&x86p_x87_push_constant);
   x87_inline_end(c, &fast);
+}
+
+/* x86p_x87_status into ECX: the stored word with TOP merged into bits 11..13.
+   EAX is scratch. */
+static void x87_inline_status_word(BlockCtx *c) {
+  X86pEmit *e = c->e;
+  const int32_t status = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, status));
+  const int32_t top = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, top));
+  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, status);
+  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rcx, ~(7u << X86P_X87_TOP_SHIFT) & 0xFFFFu);
+  x86p_emit_load8_zx(e, kX64Rax, CPU_REG, top);
+  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
+  x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rax, (uint8_t)X86P_X87_TOP_SHIFT);
+  x86p_emit_alu_r32_r32(e, kX64Or, kX64Rcx, kX64Rax);
+}
+
+/* FNSTSW AX, which calls nothing and so keeps the mirror: written to AX with EAX's upper half kept. */
+static void x87_inline_status_ax(BlockCtx *c) {
+  x87_inline_status_word(c);
+  gpr_store(c, kX86pEax, kX64Rcx, 2);
+  c->x87_kept = 1;
 }
 
 /* FNSTSW AX: the status word with the live TOP merged in, as x86p_x87_status
@@ -515,11 +537,15 @@ void emit_x87_control(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   }
 }
 
+/* An empty register leaves the flags as they were, and they are recorded again
+   as the word they stand for: the translator then knows the record is Explicit
+   after every FCOMI. */
 static void x87_compare_flags_call(X86pCpu *cpu, uint32_t index, uint32_t pops) {
+  x86p_flags_set_explicit(&cpu->flags, x86p_eflags(&cpu->flags));
   x86p_x87_compare_flags_pop(&cpu->x87, &cpu->flags, (int)index, pops);
 }
 
-/* FCOMI/FUCOMI(P): a helper call; the caller records the flags as unknown. */
+/* FCOMI/FUCOMI(P) through the helper: the inline form's slow path. */
 static void emit_x87_compare_flags(BlockCtx *c, const X86pInsn *insn) {
   const int index = insn->operands == 2 ? insn->operand[1].reg : insn->operand[0].reg;
   x86p_emit_mov_r64_r64(c->e, X86P_JIT_HOST_ARG0, CPU_REG);
@@ -543,13 +569,17 @@ static void emit_x87_fn_inline(BlockCtx *c, const X86pInsn *insn) {
   x87_inline_end(c, &fast);
 }
 
-/* FXCH, FCHS, FABS and the register compares: inline, with the helper as the
-   slow path. FTST has no inline form and takes the helper alone. */
+/* FXCH, FCHS, FABS and the register compares, FCOMI's included: inline, with
+   the helper as the slow path. FTST has no inline form and takes the helper alone. */
 static void emit_x87_register_inline(BlockCtx *c, const X86pInsn *insn) {
   X87Inline fast;
   x87_inline_register(c, insn, &fast);
   x87_inline_begin_slow(c, &fast);
-  emit_x87_register(c, insn);
+  if (x87_compare_flags_is_emittable(insn)) {
+    emit_x87_compare_flags(c, insn);
+  } else {
+    emit_x87_register(c, insn);
+  }
   x87_inline_end(c, &fast);
 }
 
@@ -573,7 +603,7 @@ void emit_x87(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
     emit_x87_store_mem(c, insn, insn_eip);
   } else if (x87_load_is_emittable(insn)) {
     emit_x87_load(c, insn, insn_eip);
-  } else if (x87_register_is_emittable(insn)) {
+  } else if (x87_register_is_emittable(insn) || x87_compare_flags_is_emittable(insn)) {
     emit_x87_register_inline(c, insn);
   } else if (x87_compare_mem_is_emittable(insn)) {
     emit_x87_compare_mem(c, insn, insn_eip);
@@ -594,8 +624,6 @@ void emit_x87(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
       emit_x87_m80(c, insn, insn_eip);
     } else if (x87_fn_is_emittable(insn)) {
       emit_x87_fn(c, insn);
-    } else if (x87_compare_flags_is_emittable(insn)) {
-      emit_x87_compare_flags(c, insn);
     } else {
       emit_x87_clear_exceptions(c);
     }

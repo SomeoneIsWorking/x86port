@@ -515,6 +515,23 @@ static void finish_compare(BlockCtx *c, X87Inline *fast, unsigned below_cc) {
   x86p_emit_store16_reg(e, CPU_REG, status_off(), kX64Rdx);
 }
 
+/*
+ * FCOMI/FUCOMI's EFLAGS from the ones the host's own FUCOMI just wrote, as
+ * x86p_x87_compare_flags records them: ZF, PF and CF, unordered included, with
+ * C1 cleared in the status word.
+ */
+static void finish_compare_flags(BlockCtx *c) {
+  X86pEmit *e = c->e;
+  x86p_emit_byte(e, 0x9Fu); /* lahf: SF ZF AF PF CF in AH */
+  x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rax, 8u);
+  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, X86P_ZF | X86P_PF | X86P_CF);
+  x86p_emit_alu_r32_imm32(e, kX64Or, kX64Rax, X86P_EFLAGS_FIXED);
+  emit_flags_explicit(c, kX64Rax);
+  x86p_emit_load16_zx(e, kX64Rdx, CPU_REG, status_off());
+  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rdx, ~(uint32_t)X86P_X87_C1);
+  x86p_emit_store16_reg(e, CPU_REG, status_off(), kX64Rdx);
+}
+
 static void zero_compare_scratch(X86pEmit *e) {
   x86p_emit_mov_r32_imm32(e, kX64Rax, 0u);
   x86p_emit_mov_r32_imm32(e, kX64Rcx, 0u);
@@ -1040,11 +1057,12 @@ void x87_inline_register(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
 #if X87_INLINE_HOST
   {
     X86pEmit *e = c->e;
-    const unsigned index = insn->operands ? (unsigned)insn->operand[0].reg : 1u;
+    const int to_flags = insn->x87 == kX86pX87InsnCompareInt;
+    const unsigned index = insn->operands ? (unsigned)insn->operand[insn->operands - 1u].reg : 1u;
     const unsigned pops = insn->x87_pops;
     const int unary = insn->x87 == kX86pX87InsnChangeSign || insn->x87 == kX86pX87InsnAbs;
     const int exchange = insn->x87 == kX86pX87InsnExchange;
-    if (!(unary || exchange || insn->x87 == kX86pX87InsnCompare) || index >= X87_MIRROR_MAX ||
+    if (!(unary || exchange || to_flags || insn->x87 == kX86pX87InsnCompare) || index >= X87_MIRROR_MAX ||
         pops > (exchange || unary ? 0u : 2u) || (pops == 2u && index != 1u)) {
       x87_cache_flush(c);
       return;
@@ -1069,7 +1087,11 @@ void x87_inline_register(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
     }
     zero_compare_scratch(e);
     x86p_emit_x87_reg(e, 0xDBu, (uint8_t)(0xE8u + index)); /* fucomi st(0), st(i) */
-    finish_compare(c, fast, (unsigned)kX86pCondB);
+    if (to_flags) {
+      finish_compare_flags(c);
+    } else {
+      finish_compare(c, fast, (unsigned)kX86pCondB);
+    }
     pop_mirrored(c, pops);
     finish_fast(c, fast);
   }
@@ -1167,25 +1189,4 @@ void x87_inline_constant(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
   (void)c;
   (void)insn;
 #endif
-}
-
-/* x86p_x87_status into ECX: the stored word with TOP merged into bits 11..13.
-   EAX is scratch. */
-void x87_inline_status_word(BlockCtx *c) {
-  X86pEmit *e = c->e;
-  const int32_t status = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, status));
-  const int32_t top = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, top));
-  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, status);
-  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rcx, ~(7u << X86P_X87_TOP_SHIFT) & 0xFFFFu);
-  x86p_emit_load8_zx(e, kX64Rax, CPU_REG, top);
-  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
-  x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rax, (uint8_t)X86P_X87_TOP_SHIFT);
-  x86p_emit_alu_r32_r32(e, kX64Or, kX64Rcx, kX64Rax);
-}
-
-/* Written to AX with EAX's upper half kept. */
-void x87_inline_status_ax(BlockCtx *c) {
-  x87_inline_status_word(c);
-  gpr_store(c, kX86pEax, kX64Rcx, 2);
-  c->x87_kept = 1;
 }

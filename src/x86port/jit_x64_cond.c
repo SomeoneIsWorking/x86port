@@ -54,11 +54,20 @@ typedef enum CondLowering {
   kCondSub,        /* `cmp a, b`, aligned: every flag SUB/CMP wrote */
   kCondAdd,        /* `add a, b`, aligned: every flag ADD wrote */
   kCondResult,     /* `test r, r`, aligned: ZF, SF, and CF = OF = 0 */
+  kCondWord,       /* `sahf` of the recorded EFLAGS word: every flag but OF */
   kCondFalse,      /* a flag the kind always clears */
   kCondTrue
 } CondLowering;
 
+static int reads_overflow(uint8_t cond) {
+  return cond == (uint8_t)kX86pCondO || cond == (uint8_t)kX86pCondNO || cond >= (uint8_t)kX86pCondL;
+}
+
 static CondLowering lowering_for(uint8_t cond, int kind) {
+  if (kind == kX86pFlagsExplicit) {
+    /* flags.c reads each flag of an Explicit record off its word. */
+    return reads_overflow(cond) ? kCondHelper : kCondWord;
+  }
   if (cond == (uint8_t)kX86pCondP || cond == (uint8_t)kX86pCondNP) {
     /* flags.c x86p_flag_pf: parity of r & 0xFF for every non-Explicit kind. */
     switch (kind) {
@@ -117,6 +126,12 @@ static void load_aligned(X86pEmit *e, X86pHostReg reg, int32_t offset, int w) {
   }
 }
 
+/* An Explicit record's width is always 4 (x86p_flags_set_explicit), whatever
+   the translator tracked. */
+static int recorded_width(int kind, int w) {
+  return kind == (int)kX86pFlagsExplicit ? 4 : w;
+}
+
 /* Host EFLAGS for `lowering`, so that the guest condition code read as a host
    one is the condition; 0, emitting nothing, for a lowering that is a
    constant. RCX and RDX are scratch here exactly as they are across the
@@ -136,6 +151,11 @@ static int emit_inline_flags(X86pEmit *e, CondLowering lowering, int w) {
     load_aligned(e, kX64Rcx, FLAG_A, w);
     load_aligned(e, kX64Rdx, FLAG_B, w);
     x86p_emit_alu_r32_r32(e, lowering == kCondSub ? kX64Cmp : kX64Add, kX64Rcx, kX64Rdx);
+    break;
+  case kCondWord:
+    x86p_emit_load32(e, kX64Rax, CPU_REG, FLAG_A);
+    x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rax, 8u);
+    x86p_emit_byte(e, 0x9Eu); /* sahf */
     break;
   case kCondResult:
     load_aligned(e, kX64Rcx, FLAG_R, w);
@@ -180,6 +200,7 @@ static CondPlace emit_condition_value(BlockCtx *c, uint8_t cond, int last_kind, 
   CondLowering lowering = kCondHelper;
   X86pEmitSite slow;
 
+  last_w = recorded_width(last_kind, last_w);
   if (last_kind >= 0 && (last_w == 1 || last_w == 2 || last_w == 4)) {
     lowering = lowering_for(cond, last_kind);
   }
@@ -226,6 +247,7 @@ static CondPlace emit_condition_value(BlockCtx *c, uint8_t cond, int last_kind, 
 }
 
 int x86p_x64_cond_is_proven(const BlockCtx *c, uint8_t cond, int last_kind, int last_w) {
+  last_w = recorded_width(last_kind, last_w);
   if (last_kind < 0 || (last_w != 1 && last_w != 2 && last_w != 4) || lowering_for(cond, last_kind) == kCondHelper) {
     return 0;
   }

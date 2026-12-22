@@ -39,6 +39,8 @@ static int g_double_arith;
 #define DATA_BYTES 0x100u
 
 static uint8_t *g_guest;
+/* The block run_case translated last. */
+static X86pJitBlock g_block;
 
 typedef struct Case {
   const char *name;
@@ -160,6 +162,7 @@ static void run_case(const Case *k, void *code, X86pJitExit ok_exit) {
     fail(k->name, reason);
     return;
   }
+  g_block = blk;
   g_checks++;
   /* Every instruction must be TRANSLATED; a block that stops early has not
      run the emitter this test is about. */
@@ -246,6 +249,7 @@ static void run_case(const Case *k, void *code, X86pJitExit ok_exit) {
 #define MOV_EAX_M_FAULT 0x8B, 0x86, 0, 0, 0, 0 /* 8B /r [esi+disp32] */
 #define SHL_EAX(n) 0xC1, 0xE0, (n)
 #define ADD_EAX_EBX 0x01, 0xD8
+#define CMP_EAX_EBX 0x39, 0xD8 /* borrows: EAX is 0 */
 #define INC_EAX 0x40
 #define JMP_NEXT 0xEB, 0x00
 #define FSQRT 0xD9, 0xFA
@@ -991,6 +995,59 @@ static void run_table(const Case *cases, size_t count, void *code, X86pJitExit o
   }
 }
 
+/*
+ * Every condition read from FCOMI's flags, as a SETcc and as the Jcc that ends
+ * a block, for each order of the operands and for an empty register, which
+ * leaves the flags of the CMP before it. The INC keeps the carry FCOMI left.
+ */
+static void run_flag_conditions(void *code) {
+  static const uint32_t kOperands[][2] = {
+      {F32_ONE, F32_THREE}, {F32_THREE, F32_ONE}, {F32_ONE, F32_ONE}, {F32_ONE, F32_QNAN}};
+  static const char *const kOrder[] = {"above", "below", "equal", "unordered", "empty"};
+  const int before = g_failed;
+  unsigned order, cond;
+  for (order = 0; order < 5u; order++) {
+    for (cond = 0; cond < 16u; cond++) {
+      const uint8_t source = order == 4u ? 5u : 1u;
+      const uint8_t program[] = {FLD_M32(0),
+                                 FLD_M32(4),
+                                 CMP_EAX_EBX,
+                                 FCOMIP_ST(source),
+                                 0x0F,
+                                 (uint8_t)(0x90u + cond),
+                                 0xC1,
+                                 INC_EAX,
+                                 FLAGS_TO_M(32)};
+      const uint8_t branch[] = {FLD_M32(0), FLD_M32(4), CMP_EAX_EBX, FCOMIP_ST(source), (uint8_t)(0x70u + cond), 0x02};
+      const uint32_t *operands = kOperands[order == 4u ? 0u : order];
+      char name[64];
+      Case k;
+      memset(&k, 0, sizeof k);
+      snprintf(name, sizeof name, "condition %X after an %s FCOMIP", cond, kOrder[order]);
+      k.name = name;
+      memcpy(k.data, operands, 2u * sizeof *operands);
+      memcpy(k.code, program, sizeof program);
+      k.code_len = sizeof program;
+      k.insns = 9u;
+      run_case(&k, code, kX86pJitExitUnsupported);
+      memset(k.code, 0, sizeof k.code);
+      memcpy(k.code, branch, sizeof branch);
+      k.code_len = sizeof branch;
+      k.insns = 5u;
+      run_case(&k, code, kX86pJitExitBlockEnd);
+#if defined(__x86_64__)
+      /* Only a condition that reads OF asks the authority. */
+      g_checks++;
+      if (g_block.cond_helper_calls != (cond < 2u || cond >= 12u ? 1u : 0u)) {
+        fail(name, "the condition was not lowered as expected");
+      }
+#endif
+    }
+  }
+  printf(
+      "%s conditions after FCOMIP%s\n", g_failed == before ? "PASS" : "FAIL", g_double_arith ? " (binary64 mode)" : "");
+}
+
 int main(void) {
   void *code;
   if (!x86p_jit_available()) {
@@ -1017,6 +1074,7 @@ int main(void) {
     run_table(kCases, sizeof kCases / sizeof kCases[0], code, kX86pJitExitUnsupported);
     run_table(kInlineEdgeCases, sizeof kInlineEdgeCases / sizeof kInlineEdgeCases[0], code, kX86pJitExitUnsupported);
     run_table(kBranchCases, sizeof kBranchCases / sizeof kBranchCases[0], code, kX86pJitExitBlockEnd);
+    run_flag_conditions(code);
   }
   jit_x64_harness_code_free(code, 65536);
   printf("\n%d check(s), %d failure(s) over %zu x87 edge case(s)\n",

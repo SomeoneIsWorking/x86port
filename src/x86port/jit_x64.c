@@ -1029,7 +1029,7 @@ static X86pJitStatus translate(const X86pMem *mem,
     case kX86pInsnX87:
       emit_x87(&ctx, &insn, pc);
       if (insn.x87 == (uint8_t)kX86pX87InsnCompareInt) {
-        last_kind = -1;
+        last_kind = (int)kX86pFlagsExplicit;
         last_w = -1;
       }
       break;
