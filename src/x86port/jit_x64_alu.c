@@ -167,6 +167,62 @@ static void emit_read_alu_src(BlockCtx *c, X86pHostReg dst, const X86pOperand *o
   gpr_load(c, dst, o->reg, w);
 }
 
+/* host ALU `op` with the non-memory operand `o`, or with `reg` for the rest. */
+static void emit_alu_with(BlockCtx *c, X86pHostAlu op, X86pHostReg dst, const X86pOperand *o, X86pHostReg reg) {
+  if (o->kind == kX86pOperandImm) {
+    x86p_emit_alu_r32_imm32(c->e, op, dst, o->imm);
+  } else {
+    x86p_emit_alu_r32_r32(c->e, op, dst, reg);
+  }
+}
+
+/* The inlined form of a dword register destination, computed in the register's
+   cache register: the host's flags at its end are the recorded ones. */
+static void emit_alu_reg32(BlockCtx *c,
+                           const X86pInsn *insn,
+                           X86pHostAlu host,
+                           X86pFlagKind kind,
+                           int writes_dest,
+                           int flags_dead,
+                           uint32_t insn_eip) {
+  X86pEmit *e = c->e;
+  const X86pOperand *dst = &insn->operand[0];
+  const X86pOperand *src = &insn->operand[1];
+  X86pHostReg b = kX64Rdx;
+  if (src->kind == kX86pOperandMem) {
+    x86p_emit_load32_m(e, kX64Rdx, emit_mem_operand_w(c, src, insn_eip, 4));
+  } else if (src->kind != kX86pOperandImm) {
+    b = gpr_source(c, src->reg, kX64Rdx);
+  }
+  if (flags_dead && !writes_dest) {
+    return;
+  }
+  const X86pHostReg a = gpr_source(c, dst->reg, kX64Rsi);
+  if (flags_dead) {
+    emit_alu_with(c, host, a, src, b);
+    gpr_store(c, dst->reg, a, 4);
+    return;
+  }
+  x86p_emit_store32(e, CPU_REG, FLAG_A, a);
+  if (src->kind == kX86pOperandImm) {
+    x86p_emit_store32_imm(e, CPU_REG, FLAG_B, src->imm);
+  } else {
+    x86p_emit_store32(e, CPU_REG, FLAG_B, b);
+  }
+  X86pHostReg r = a;
+  if (!writes_dest) {
+    r = kX64Rax;
+    x86p_emit_mov_r32_r32(e, r, a);
+  }
+  emit_alu_with(c, host, r, src, b);
+  x86p_emit_store32(e, CPU_REG, FLAG_R, r);
+  store_flag_kind(c, kind, 4);
+  if (writes_dest) {
+    gpr_store(c, dst->reg, r, 4);
+  }
+  host_flags_hold(c);
+}
+
 /*
  * The inlined form: native host arithmetic plus the lazy tuple written
  * directly, with no call at all.
@@ -211,6 +267,10 @@ void emit_alu_inline(BlockCtx *c,
    */
   const int carry_live = x86p_flags_carry_in_is_live(kind);
 
+  if (dst->kind == kX86pOperandReg && dst->size == 4 && !carry_live) {
+    emit_alu_reg32(c, insn, host, kind, writes_dest, flags_dead, insn_eip);
+    return;
+  }
   if (!flags_dead && carry_live) {
     c->flag_helper_calls += (unsigned)emit_compute_carry_in(c, last_kind);
   }
@@ -281,6 +341,9 @@ void emit_alu_inline(BlockCtx *c,
       gpr_store(c, dst->reg, kX64Rax, w);
     }
   }
+  if (w == 4 && !flags_dead) {
+    host_flags_hold(c); /* stores alone since the operation */
+  }
 }
 
 /*
@@ -301,6 +364,19 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
   const int w = o->size;
   const int is_mem = (o->kind == kX86pOperandMem);
   X86pFlagKind kind;
+
+  if (!is_mem && w == 4 && (insn->alu == (uint8_t)kX86pAluNot || (flags_dead && insn->alu != (uint8_t)kX86pAluNeg))) {
+    const X86pHostReg r = gpr_source(c, o->reg, kX64Rax);
+    if (insn->alu == (uint8_t)kX86pAluNot) {
+      x86p_emit_alu_r32_imm32(c->e, kX64Xor, r, 0xFFFFFFFFu);
+    } else {
+      x86p_emit_alu_r32_imm32(c->e, insn->alu == (uint8_t)kX86pAluInc ? kX64Add : kX64Sub, r, 1u);
+    }
+    gpr_store(c, o->reg, r, 4);
+    return insn->alu == (uint8_t)kX86pAluNot   ? -1
+           : insn->alu == (uint8_t)kX86pAluInc ? (int)kX86pFlagsInc
+                                               : (int)kX86pFlagsDec;
+  }
 
   if (insn->alu == (uint8_t)kX86pAluNot) {
     if (is_mem) {
@@ -382,6 +458,9 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
     emit_store_w(c->e, HOSTPTR_REG, 0, kX64Rax, w);
   } else {
     gpr_store(c, o->reg, kX64Rax, w);
+  }
+  if (w == 4 && !flags_dead) {
+    host_flags_hold(c); /* stores alone since the operation */
   }
   return (int)kind;
 }
@@ -477,6 +556,34 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
   const X86pFlagKind kind = op == kX64Shl ? kX86pFlagsShl : op == kX64Shr ? kX86pFlagsShr : kX86pFlagsSar;
   X86pEmitSite zero = {0};
 
+  if (dst->kind == kX86pOperandReg && w == 4 && (by_cl ? flags_dead : count != 0u)) {
+    /* In the register's cache register. With the flags dead the host's rule for
+       a count in CL, masked to five bits and nothing done at zero, is the
+       guest's. */
+    if (by_cl) {
+      gpr_load(c, kX64Rcx, src->reg, src->size);
+    }
+    const X86pHostReg r = gpr_source(c, dst->reg, kX64Rax);
+    if (!flags_dead) {
+      x86p_emit_store32(e, CPU_REG, FLAG_A, r);
+      x86p_emit_store32_imm(e, CPU_REG, FLAG_B, count);
+    }
+    if (by_cl) {
+      x86p_emit_shift_r32_cl(e, op, r);
+    } else {
+      x86p_emit_shift_r32_imm8(e, op, r, (uint8_t)count);
+    }
+    if (!flags_dead) {
+      x86p_emit_store32(e, CPU_REG, FLAG_R, r);
+      store_flag_kind(c, kind, 4);
+    }
+    gpr_store(c, dst->reg, r, 4);
+    if (flags_dead) {
+      return SHIFT_FLAGS_UNCHANGED;
+    }
+    host_flags_hold(c);
+    return (int)kind;
+  }
   if (dst->kind == kX86pOperandMem) {
     /* Even at a zero count: the access still happens, and faults. */
     emit_mem_prepare_w(c, dst, insn_eip, w);

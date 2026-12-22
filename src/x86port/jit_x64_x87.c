@@ -403,7 +403,7 @@ void emit_x87_store_reg(BlockCtx *c, const X86pInsn *insn) {
  * guest control word), then the bounds check, then the store, then the pop.
  *
  * The scratch slot is released BEFORE emit_mem_prepare_w so its fault stub sees
- * the post-prologue RSP; the narrowed bits survive that in R9, which the
+ * the post-prologue RSP; the narrowed bits survive that in RDX, which the
  * address path (RAX/RDI/R10/R11) does not touch.
  */
 void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
@@ -435,16 +435,16 @@ void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
                   : w == 4 ? (const void *)&jit_x87_to_i32
                            : (const void *)&jit_x87_to_i64)
                : (w == 4 ? (const void *)&jit_x87_to_f32 : (const void *)&jit_x87_to_f64));
-  x86p_emit_mov_r64_r64(e, kX64R9, kX64Rax);
+  x86p_emit_mov_r64_r64(e, kX64Rdx, kX64Rax);
   x86p_emit_alu_r64_imm8(e, kX64Add, kX64Rsp, 16);
 
   emit_mem_prepare_w(c, o0, insn_eip, w);
   if (w == 2) {
-    x86p_emit_store16_reg(e, HOSTPTR_REG, 0, kX64R9);
+    x86p_emit_store16_reg(e, HOSTPTR_REG, 0, kX64Rdx);
   } else if (w == 4) {
-    x86p_emit_store32(e, HOSTPTR_REG, 0, kX64R9);
+    x86p_emit_store32(e, HOSTPTR_REG, 0, kX64Rdx);
   } else {
-    x86p_emit_store64(e, HOSTPTR_REG, 0, kX64R9);
+    x86p_emit_store64(e, HOSTPTR_REG, 0, kX64Rdx);
   }
   for (i = 0; i < (int)insn->x87_pops; i++) {
     x87_lea_self(e);
@@ -480,7 +480,7 @@ int x64_x87_is_emittable(const X86pInsn *insn) {
  * The store keeps the interpreter's order, as emit_x87_store_mem does: read
  * ST(0), and only when it is not empty encode it, bounds-check the ten bytes,
  * write them and pop. An empty ST(0) touches no memory and faults on nothing.
- * The encoding crosses emit_mem_prepare_w in R9 (bytes 0-7) and R8 (bytes 8-9),
+ * The encoding crosses emit_mem_prepare_w in RDX (bytes 0-7) and RCX (bytes 8-9),
  * which the address path does not touch.
  */
 /* ST(0) as its ten-byte encoding; 0, and nothing written, when it is empty. */
@@ -513,12 +513,12 @@ static void emit_x87_m80(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   x87_call(e, (const void *)&jit_x87_top_f80);
   x86p_emit_test_r32_r32(e, kX64Rax, kX64Rax);
   empty = x86p_emit_jcc_rel32(e, 0x4u); /* jz: ST(0) empty -> no store, no pop, no fault */
-  x86p_emit_load64(e, kX64R9, kX64Rsp, x87_scratch_off());
-  x86p_emit_load16_zx(e, kX64R8, kX64Rsp, x87_scratch_off() + 8);
+  x86p_emit_load64(e, kX64Rdx, kX64Rsp, x87_scratch_off());
+  x86p_emit_load16_zx(e, kX64Rcx, kX64Rsp, x87_scratch_off() + 8);
   x86p_emit_alu_r64_imm8(e, kX64Add, kX64Rsp, 16);
   emit_mem_prepare_w(c, o0, insn_eip, 10);
-  x86p_emit_store64(e, HOSTPTR_REG, 0, kX64R9);
-  x86p_emit_store16_reg(e, HOSTPTR_REG, 8, kX64R8);
+  x86p_emit_store64(e, HOSTPTR_REG, 0, kX64Rdx);
+  x86p_emit_store16_reg(e, HOSTPTR_REG, 8, kX64Rcx);
   for (i = 0; i < (int)insn->x87_pops; i++) {
     x87_lea_self(e);
     x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG1, 0u);

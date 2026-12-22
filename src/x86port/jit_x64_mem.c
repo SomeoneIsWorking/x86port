@@ -78,10 +78,13 @@ static void emit_address_steps(BlockCtx *c, const X86pOperand *o) {
 
 /* One 32-bit lea from the registers where they are -- cached, or loaded into
    EA_REG and ADDR_TMP -- which sums, scales and wraps as the guest does. */
-void emit_address_parts(BlockCtx *c, const X86pOperand *o) {
+static void emit_address_into(BlockCtx *c, const X86pOperand *o, X86pHostReg to) {
   X86pEmit *e = c->e;
   if (o->index >= 0 && o->index_low_byte) {
     emit_address_steps(c, o);
+    if (to != EA_REG) {
+      x86p_emit_mov_r32_r32(e, to, EA_REG);
+    }
     return;
   }
   X86pHostMem m = x86p_host_mem(EA_REG, (int32_t)o->disp);
@@ -96,14 +99,24 @@ void emit_address_parts(BlockCtx *c, const X86pOperand *o) {
     m.scale = (uint8_t)scale_shift(o->scale);
   }
   if (!m.based && !m.indexed) {
-    x86p_emit_mov_r32_imm32(e, EA_REG, (uint32_t)o->disp);
+    x86p_emit_mov_r32_imm32(e, to, (uint32_t)o->disp);
   } else if (m.based && !m.indexed && m.disp == 0) {
-    if (m.base != EA_REG) {
-      x86p_emit_mov_r32_r32(e, EA_REG, m.base);
+    if (m.base != to) {
+      x86p_emit_mov_r32_r32(e, to, m.base);
     }
   } else {
-    x86p_emit_lea32_m(e, EA_REG, m);
+    x86p_emit_lea32_m(e, to, m);
   }
+}
+
+void emit_address_parts(BlockCtx *c, const X86pOperand *o) {
+  emit_address_into(c, o, EA_REG);
+}
+
+void emit_address_to_gpr(BlockCtx *c, const X86pOperand *o, int reg) {
+  const X86pHostReg to = gpr_target(c, reg, EA_REG);
+  emit_address_into(c, o, to);
+  gpr_store(c, reg, to, 4);
 }
 
 /*
@@ -159,7 +172,7 @@ static X86pHostReg plan_offset_reg(const MemPlan *plan) {
  *
  * The failing branch is bound to the fault stub with `insn_eip`.
  */
-static int plan_is_guarded(const MemPlan *plan, int w) {
+int plan_is_guarded(const MemPlan *plan, int w) {
   return plan->lo == 0u && plan->size == UINT32_MAX && (uint32_t)w <= plan->guard_above;
 }
 
@@ -226,6 +239,10 @@ void emit_host_pointer(BlockCtx *c) {
     return;
   }
   x86p_emit_lea64_m(c->e, HOSTPTR_REG, host_operand(c, plan_offset_reg(&c->plan)));
+}
+
+X86pHostMem emit_guarded_operand(BlockCtx *c, X86pHostReg address) {
+  return host_operand(c, address);
 }
 
 X86pHostMem emit_host_operand(BlockCtx *c) {

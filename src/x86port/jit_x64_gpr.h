@@ -9,12 +9,20 @@
  * translated code.
  *
  * THE CACHE is WRITE-THROUGH. A block gives up to GPR_CACHE_SLOTS guest
- * registers a callee-saved host register each, the first ones it uses at full
+ * registers a host register each, the first ones it uses at full
  * width. Every store still writes X86pCpu.reg, and a full-width store also
  * writes the host register, so memory is always complete: an exit, a fault, a
  * helper and the next block find the guest state where they always did, and
  * nothing is ever written back. A load reads the host register instead of
  * memory while the cache knows the two agree.
+ *
+ * THE HOST REGISTERS are every one the emitter has no other use for: three
+ * callee-saved ones, then R8 and R9 under System V, where they are helper
+ * arguments five and six and are written only after a call's operands are read
+ * (under Win64 they are arguments three and four), then the two the x87 track
+ * holds its TOP and occupancy in, until a block's first x87 form
+ * (gpr_yield_x87). A call drops the live set whichever they are, so a
+ * caller-saved one costs nothing more.
  *
  * WHEN THEY AGREE. BlockCtx.gpr_live has a bit per guest register whose host
  * register equals memory. It is only trusted between two points of the emitted
@@ -73,6 +81,16 @@ void gpr_load(BlockCtx *c, X86pHostReg dst, int reg, int w);
    has none. Every write to a cache register is 32 bits wide, so a live one's
    upper half is zero and it can index a host address as it stands. */
 X86pHostReg gpr_source(BlockCtx *c, int reg, X86pHostReg scratch);
+
+/* The host register to compute dword guest register `reg`'s whole new value
+   in: its cache register, not loaded, or `scratch`. Pass it to gpr_store.
+   What gpr_source returned for the same register is this one, so a value is
+   also changed in place there. */
+X86pHostReg gpr_target(BlockCtx *c, int reg, X86pHostReg scratch);
+
+/* The block's next form may load X87_TOP_REG and X87_FULL_REG: the guest registers
+   cached there go back to memory, and no other gets them in this block. */
+void gpr_yield_x87(BlockCtx *c);
 
 /* Store `src` (or `imm`) to guest register operand `reg` at width `w`. */
 void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w);

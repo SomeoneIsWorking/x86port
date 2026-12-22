@@ -11,11 +11,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The host registers the cache hands out, in order. Callee-saved under both
-   host ABIs and saved by the block's frame (jit_x64_abi.h), and used for
-   nothing else in a block but a spill of R12 that a helper call brackets. */
-#define GPR_CACHE_SLOTS 3u
-static const X86pHostReg kGprCacheReg[GPR_CACHE_SLOTS] = {kX64R12, kX64R13, kX64Rbp};
+/* The host registers the cache hands out, in order (jit_x64_gpr.h, THE HOST
+   REGISTERS). The last two are the x87 track's once a block has an x87 form. */
+#if defined(_WIN32)
+#define GPR_CACHE_SLOTS 5u
+static const X86pHostReg kGprCacheReg[GPR_CACHE_SLOTS] = {kX64R12, kX64R13, kX64Rbp, X87_TOP_REG, X87_FULL_REG};
+#else
+#define GPR_CACHE_SLOTS 7u
+static const X86pHostReg kGprCacheReg[GPR_CACHE_SLOTS] = {
+    kX64R12, kX64R13, kX64Rbp, kX64R8, kX64R9, X87_TOP_REG, X87_FULL_REG};
+#endif
+#define GPR_X87_SLOTS 2u
 
 /* The host XMM registers the XMM cache hands out, in order: caller-saved
    under the host ABI (jit_x64_gpr.h, THE XMM REGISTERS). */
@@ -64,10 +70,11 @@ static int32_t xmm_off(int reg) {
    or when `claim` and a slot is free, which gives it that slot. */
 static int cache_reg(BlockCtx *c, int r, int claim, X86pHostReg *host) {
   if (!c->gpr_slot[r]) {
-    if (!claim || c->gpr_slots >= GPR_CACHE_SLOTS) {
+    if (!claim || c->gpr_slots >= GPR_CACHE_SLOTS - (c->gpr_x87 ? GPR_X87_SLOTS : 0u)) {
       return 0;
     }
     c->gpr_slot[r] = (uint8_t)++c->gpr_slots;
+    c->gpr_live &= ~(1u << r); /* a set restored from before gpr_yield_x87 may still name it */
   }
   *host = kGprCacheReg[c->gpr_slot[r] - 1u];
   return 1;
@@ -78,6 +85,13 @@ static int cache_reg(BlockCtx *c, int r, int claim, X86pHostReg *host) {
 static int dword_reg(int reg, int w, int *shift) {
   *shift = 0;
   return w == 1 ? x86p_byte_reg(reg, shift) : reg;
+}
+
+/* A dword into a register, unless it is there. */
+static void keep(BlockCtx *c, X86pHostReg to, X86pHostReg value) {
+  if (to != value) {
+    x86p_emit_mov_r32_r32(c->e, to, value);
+  }
 }
 
 void gpr_load(BlockCtx *c, X86pHostReg dst, int reg, int w) {
@@ -93,7 +107,7 @@ void gpr_load(BlockCtx *c, X86pHostReg dst, int reg, int w) {
     x86p_emit_load32(c->e, host, CPU_REG, reg_off(r));
     c->gpr_live |= 1u << r;
   }
-  x86p_emit_mov_r32_r32(c->e, dst, host);
+  keep(c, dst, host);
   if (shift) {
     x86p_emit_shift_r32_imm8(c->e, kX64Shr, dst, (uint8_t)shift);
   }
@@ -116,6 +130,27 @@ X86pHostReg gpr_source(BlockCtx *c, int reg, X86pHostReg scratch) {
   return host;
 }
 
+X86pHostReg gpr_target(BlockCtx *c, int reg, X86pHostReg scratch) {
+  X86pHostReg host;
+  refresh(c);
+  return cache_reg(c, reg, 1, &host) ? host : scratch;
+}
+
+void gpr_yield_x87(BlockCtx *c) {
+  if (c->gpr_x87) {
+    return;
+  }
+  for (int r = 0; r < 8; r++) {
+    if (c->gpr_slot[r] > GPR_CACHE_SLOTS - GPR_X87_SLOTS) {
+      gpr_write_back_reg(c, r);
+      c->gpr_live &= ~(1u << r);
+      c->gpr_slot[r] = 0u;
+      c->gpr_slots--;
+    }
+  }
+  c->gpr_x87 = 1;
+}
+
 void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w) {
   int shift;
   const int r = dword_reg(reg, w, &shift);
@@ -123,7 +158,7 @@ void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w) {
   refresh(c);
   const int cached = cache_reg(c, r, w == 4, &host);
   if (cached && w == 4 && deferring(c)) {
-    x86p_emit_mov_r32_r32(c->e, host, src);
+    keep(c, host, src);
     c->gpr_live |= 1u << r;
     c->gpr_dirty |= 1u << r;
     c->deferred_writes++;
@@ -138,7 +173,7 @@ void gpr_store(BlockCtx *c, int reg, X86pHostReg src, int w) {
   }
   c->gpr_dirty &= ~(1u << r);
   if (w == 4) {
-    x86p_emit_mov_r32_r32(c->e, host, src);
+    keep(c, host, src);
     c->gpr_live |= 1u << r;
   } else {
     c->gpr_live &= ~(1u << r);
@@ -255,6 +290,7 @@ static void gpr_write_back_reg(BlockCtx *c, int r) {
 void gpr_write_back(BlockCtx *c) {
   const unsigned had = c->gpr_dirty | c->xmm_dirty;
   const size_t start = c->e->len;
+  const int flags_held = host_flags_held(c);
   refresh(c);
   for (int r = 0; r < 8; r++) {
     gpr_write_back_reg(c, r);
@@ -263,6 +299,9 @@ void gpr_write_back(BlockCtx *c) {
     }
   }
   c->xmm_dirty = 0u;
+  if (flags_held) {
+    host_flags_hold(c); /* only moves above */
+  }
   if (had) {
     gpr_check(c); /* the checked build: memory is exact here */
   }
@@ -283,6 +322,7 @@ int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, i
   case kX86pInsnXchg:
   case kX86pInsnPush:
   case kX86pInsnPop:
+  case kX86pInsnLeave:
   case kX86pInsnNop:
   case kX86pInsnCdq:
   case kX86pInsnCwde:
@@ -310,9 +350,9 @@ int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, i
 }
 
 size_t gpr_write_back_bytes(void) {
-  /* Three dword stores and eight sixteen-byte ones, and the checked build's
+  /* Seven dword stores and eight sixteen-byte ones, and the checked build's
      comparison of every cached register after them. */
-  return X86P_JIT_GPR_CHECK ? 512u : 96u;
+  return X86P_JIT_GPR_CHECK ? 640u : 112u;
 }
 
 void gpr_forget(BlockCtx *c) {

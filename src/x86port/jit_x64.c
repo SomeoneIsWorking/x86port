@@ -407,14 +407,22 @@ insn_fit(const BlockCtx *c, size_t *insn_start, size_t *tail_mark, uint32_t pc, 
  * that are not addresses at all.
  */
 static void emit_lea(BlockCtx *c, const X86pInsn *insn) {
-  emit_address_parts(c, &insn->operand[1]);
-  gpr_store(c, insn->operand[0].reg, EA_REG, 4);
+  emit_address_to_gpr(c, &insn->operand[1], insn->operand[0].reg);
 }
 
 /* LEAVE is ordered state transition, not a MOV followed by an ordinary POP:
    ESP becomes EBP before the stack read, and remains there if that read faults.
    Only a successful read advances ESP and replaces EBP. */
 static void emit_leave(BlockCtx *c, uint32_t insn_eip) {
+  if (plan_is_guarded(&c->plan, 4)) {
+    const X86pHostReg ebp = gpr_source(c, kX86pEbp, EA_REG);
+    const X86pHostReg esp = gpr_target(c, kX86pEsp, kX64Rdx);
+    x86p_emit_lea32_m(c->e, esp, x86p_host_mem(ebp, 4));
+    x86p_emit_load32_m(c->e, ebp, emit_guarded_operand(c, ebp));
+    gpr_store(c, kX86pEsp, esp, 4);
+    gpr_store(c, kX86pEbp, ebp, 4);
+    return;
+  }
   gpr_load(c, EA_REG, kX86pEbp, 4);
   gpr_store(c, kX86pEsp, EA_REG, 4);
   emit_bounds_check(c, 4, insn_eip);
@@ -469,17 +477,30 @@ static void emit_string(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   note_fault(c, failed, insn_eip);
 }
 
-/* Push whatever is in RSI. The one implementation of the stack store, shared by
-   PUSH and by CALL's return address, so the fault ordering above is stated once
-   rather than reproduced next to each caller. */
-void emit_push_rsi(BlockCtx *c, uint32_t insn_eip) {
+/* Push host register `value`: RSI, or a cache register that is not ESP's. The
+   one implementation of the stack store, shared by PUSH and by CALL's return
+   address, so the fault ordering above is stated once rather than reproduced
+   next to each caller. A guarded mapping delivers no fault to order against,
+   so ESP moves first, in its cache register. */
+static void emit_push_value(BlockCtx *c, X86pHostReg value, uint32_t insn_eip) {
+  if (plan_is_guarded(&c->plan, 4)) {
+    const X86pHostReg esp = gpr_source(c, kX86pEsp, EA_REG);
+    x86p_emit_alu_r32_imm32(c->e, kX64Sub, esp, 4u);
+    x86p_emit_store32_m(c->e, emit_guarded_operand(c, esp), value);
+    gpr_store(c, kX86pEsp, esp, 4);
+    return;
+  }
   gpr_load(c, EA_REG, kX86pEsp, 4);
   x86p_emit_alu_r32_imm32(c->e, kX64Sub, EA_REG, 4u);
   emit_bounds_check(c, 4, insn_eip);
-  x86p_emit_store32_m(c->e, emit_host_operand(c), kX64Rsi);
+  x86p_emit_store32_m(c->e, emit_host_operand(c), value);
   /* The bounds check preserves EA_REG, so the new ESP is still here and needs
      no second computation. */
   gpr_store(c, kX86pEsp, EA_REG, 4);
+}
+
+void emit_push_rsi(BlockCtx *c, uint32_t insn_eip) {
+  emit_push_value(c, kX64Rsi, insn_eip);
 }
 
 static void emit_push(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
@@ -489,8 +510,11 @@ static void emit_push(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
     x86p_emit_mov_r32_imm32(c->e, kX64Rsi, x86p_sign_extend(o->imm, o->size));
   } else if (o->kind == kX86pOperandMem) {
     x86p_emit_load32_m(c->e, kX64Rsi, emit_mem_operand_w(c, o, insn_eip, 4));
+  } else if (o->reg == kX86pEsp) {
+    gpr_load(c, kX64Rsi, o->reg, 4); /* the old value: ESP moves in place */
   } else {
-    gpr_load(c, kX64Rsi, o->reg, 4);
+    emit_push_value(c, gpr_source(c, o->reg, kX64Rsi), insn_eip);
+    return;
   }
 
   emit_push_rsi(c, insn_eip);
@@ -501,6 +525,13 @@ static void emit_push(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
    emit_push_rsi below the corresponding PUSH). The caller decides where the
    popped value in RSI ends up. */
 static void emit_pop_rsi(BlockCtx *c, uint32_t insn_eip) {
+  if (plan_is_guarded(&c->plan, 4)) {
+    const X86pHostReg esp = gpr_source(c, kX86pEsp, EA_REG);
+    x86p_emit_load32_m(c->e, kX64Rsi, emit_guarded_operand(c, esp));
+    x86p_emit_alu_r32_imm32(c->e, kX64Add, esp, 4u);
+    gpr_store(c, kX86pEsp, esp, 4);
+    return;
+  }
   gpr_load(c, EA_REG, kX86pEsp, 4);
   emit_bounds_check(c, 4, insn_eip);
   x86p_emit_load32_m(c->e, kX64Rsi, emit_host_operand(c));
@@ -512,6 +543,18 @@ static void emit_pop_rsi(BlockCtx *c, uint32_t insn_eip) {
 
 static void emit_pop(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   const X86pOperand *o = &insn->operand[0];
+
+  if (o->kind == kX86pOperandReg && plan_is_guarded(&c->plan, 4)) {
+    const X86pHostReg esp = gpr_source(c, kX86pEsp, EA_REG);
+    const X86pHostReg to = gpr_target(c, o->reg, kX64Rsi);
+    x86p_emit_load32_m(c->e, to, emit_guarded_operand(c, esp));
+    if (o->reg != kX86pEsp) {
+      x86p_emit_alu_r32_imm32(c->e, kX64Add, esp, 4u);
+      gpr_store(c, kX86pEsp, esp, 4);
+    }
+    gpr_store(c, o->reg, to, 4);
+    return;
+  }
 
   emit_pop_rsi(c, insn_eip);
 
@@ -568,8 +611,13 @@ static void emit_mov(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
       emit_store_imm_w_m(c->e, to, src->imm, w);
       return;
     }
-    gpr_load(c, kX64Rdx, src->reg, w);
-    emit_store_w_m(c->e, to, kX64Rdx, w);
+    X86pHostReg value = kX64Rdx;
+    if (w == 4) {
+      value = gpr_source(c, src->reg, value);
+    } else {
+      gpr_load(c, value, src->reg, w);
+    }
+    emit_store_w_m(c->e, to, value, w);
     return;
   }
 
@@ -577,12 +625,19 @@ static void emit_mov(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
     gpr_store_imm(c, dst->reg, src->imm, w);
     return;
   }
+  X86pHostReg value = kX64Rax;
   if (src->kind == kX86pOperandMem) {
-    emit_load_w_m(c->e, kX64Rax, emit_mem_operand_w(c, src, insn_eip, w), w);
+    const X86pHostMem from = emit_mem_operand_w(c, src, insn_eip, w);
+    if (w == 4) {
+      value = gpr_target(c, dst->reg, value);
+    }
+    emit_load_w_m(c->e, value, from, w);
+  } else if (w == 4) {
+    value = gpr_source(c, src->reg, value);
   } else {
-    gpr_load(c, kX64Rax, src->reg, w);
+    gpr_load(c, value, src->reg, w);
   }
-  gpr_store(c, dst->reg, kX64Rax, w);
+  gpr_store(c, dst->reg, value, w);
 }
 
 static void emit_xchg32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
@@ -620,20 +675,24 @@ static void emit_movx(BlockCtx *c, const X86pInsn *insn, int is_signed, uint32_t
   const X86pOperand *src = &insn->operand[1];
   const int sw = src->size; /* 1 or 2 */
   const int dw = dst->size; /* 2 or 4 */
+  X86pHostReg value = kX64Rax;
 
   if (src->kind == kX86pOperandMem) {
-    emit_load_w_m(c->e, kX64Rax, emit_mem_operand_w(c, src, insn_eip, sw), sw);
+    const X86pHostMem from = emit_mem_operand_w(c, src, insn_eip, sw);
+    value = dw == 4 ? gpr_target(c, dst->reg, value) : value;
+    emit_load_w_m(c->e, value, from, sw);
   } else {
-    gpr_load(c, kX64Rax, src->reg, sw);
+    value = dw == 4 ? gpr_target(c, dst->reg, value) : value;
+    gpr_load(c, value, src->reg, sw);
   }
 
   if (is_signed) {
     const uint8_t fill = (uint8_t)(32 - 8 * sw);
-    x86p_emit_shift_r32_imm8(c->e, kX64Shl, kX64Rax, fill);
-    x86p_emit_shift_r32_imm8(c->e, kX64Sar, kX64Rax, fill);
+    x86p_emit_shift_r32_imm8(c->e, kX64Shl, value, fill);
+    x86p_emit_shift_r32_imm8(c->e, kX64Sar, value, fill);
   }
 
-  gpr_store(c, dst->reg, kX64Rax, dw);
+  gpr_store(c, dst->reg, value, dw);
 }
 
 /*
@@ -990,6 +1049,7 @@ static X86pJitStatus translate(const X86pMem *mem,
       }
       break;
     case kX86pInsnX87:
+      gpr_yield_x87(&ctx);
       emit_x87(&ctx, &insn, pc);
       if (insn.x87 == (uint8_t)kX86pX87InsnCompareInt) {
         last_kind = (int)kX86pFlagsExplicit;

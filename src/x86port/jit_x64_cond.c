@@ -136,7 +136,10 @@ static int recorded_width(int kind, int w) {
    one is the condition; 0, emitting nothing, for a lowering that is a
    constant. RCX and RDX are scratch here exactly as they are across the
    helper call. */
-static int emit_inline_flags(X86pEmit *e, CondLowering lowering, int w) {
+static int emit_inline_flags(X86pEmit *e, CondLowering lowering, int w, int held) {
+  if (held && (lowering == kCondParity || lowering == kCondSub || lowering == kCondAdd || lowering == kCondResult)) {
+    return 1; /* THE HOST'S FLAGS (jit_x64_internal.h) */
+  }
   switch (lowering) {
   case kCondFalse:
   case kCondTrue:
@@ -166,8 +169,8 @@ static int emit_inline_flags(X86pEmit *e, CondLowering lowering, int w) {
 }
 
 /* RAX = the condition as 0 or 1, by `lowering`. */
-static void emit_inline_value(X86pEmit *e, uint8_t cond, CondLowering lowering, int w) {
-  if (!emit_inline_flags(e, lowering, w)) {
+static void emit_inline_value(X86pEmit *e, uint8_t cond, CondLowering lowering, int w, int held) {
+  if (!emit_inline_flags(e, lowering, w, held)) {
     x86p_emit_mov_r32_imm32(e, kX64Rax, lowering == kCondTrue ? 1u : 0u);
     return;
   }
@@ -217,17 +220,18 @@ static CondPlace emit_condition_value(BlockCtx *c, uint8_t cond, int last_kind, 
   c->cond_inline++;
   const uint16_t word = flag_kind_word((unsigned)last_kind, (unsigned)last_w);
   if (c->flag_word_known && c->flag_word == word && c->flag_word_epoch == block_flow_epoch(e)) {
+    const int held = last_w == 4 && host_flags_held(c);
     c->cond_proven++;
-    if (out_of_line && emit_inline_flags(e, lowering, last_w)) {
+    if (out_of_line && emit_inline_flags(e, lowering, last_w, held)) {
       return kCondOnHostFlags;
     }
-    emit_inline_value(e, cond, lowering, last_w);
+    emit_inline_value(e, cond, lowering, last_w, held);
     return kCondInRax;
   }
   x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, flag_kind_off());
   x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, word);
   slow = x86p_emit_jcc_rel32(e, (unsigned)kX86pCondNZ);
-  emit_inline_value(e, cond, lowering, last_w);
+  emit_inline_value(e, cond, lowering, last_w, 0);
   if (out_of_line && !c->has_cond_slow) {
     c->has_cond_slow = 1;
     c->cond_slow_guard = slow;

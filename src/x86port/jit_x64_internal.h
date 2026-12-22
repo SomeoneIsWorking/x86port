@@ -44,7 +44,7 @@
  *
  * R10, a scratch register, because no other is left: under both host ABIs the
  * block keeps RBX (the CPU), R12, R13 and RBP (the guest register cache) and
- * R14 and R15 (the x87 cache) callee-saved, and Win64's other two, RSI and
+ * R14 and R15 (the x87 cache, or two more guest registers) callee-saved, and Win64's other two, RSI and
  * RDI, are this emitter's scratch. Taking one of those six would shrink a
  * cache. R10 is an argument register under neither ABI, so setting up a
  * helper's arguments never touches it, and no emitter uses it as scratch. A
@@ -103,7 +103,7 @@
  *
  * WHAT DEFERS (insn_defers_writes): only instructions whose lowering calls
  * nothing, binds no jump and reads no register from X86pCpu directly: MOV,
- * MOVZX, MOVSX, LEA, XCHG, PUSH and POP, NOP, CDQ, CWDE, BSWAP, the inline
+ * MOVZX, MOVSX, LEA, XCHG, PUSH, POP and LEAVE, NOP, CDQ, CWDE, BSWAP, the inline
  * ALU forms, a shift by a constant, INC, DEC, NEG and NOT where the carry-in
  * is inline, SETcc and CMOVcc where the condition is read inline off a
  * proven flag kind, and the SIMD forms emit_simd_bits lowers but EMMS. Any
@@ -223,6 +223,7 @@ typedef struct BlockCtx {
      that set was last known good. */
   uint8_t gpr_slot[8];
   unsigned gpr_slots;
+  int gpr_x87; /* the x87 track has its two registers, for the rest of the block */
   unsigned gpr_live;
   unsigned gpr_epoch;
   /* The same for the guest XMM registers, in host XMM registers. */
@@ -248,6 +249,7 @@ typedef struct BlockCtx {
   int flag_word_known;
   uint16_t flag_word;
   unsigned flag_word_epoch;
+  size_t host_flags_at; /* THE HOST'S FLAGS below: the position they hold at */
   unsigned flag_helper_calls;
   unsigned conds;
   unsigned cond_unknown_kind;
@@ -280,6 +282,17 @@ typedef struct BlockCtx {
    no other path arrived. */
 static inline unsigned block_flow_epoch(const X86pEmit *e) {
   return e->calls + e->sites_bound;
+}
+
+/* THE HOST'S FLAGS after a 32-bit ALU form are the guest's, wherever flags.c
+   derives them from the recorded tuple, and stay so while only moves follow.
+   A form that ends that way says so, and a condition read at the same position
+   of the code needs no second comparison. */
+static inline void host_flags_hold(BlockCtx *c) {
+  c->host_flags_at = c->e->len;
+}
+static inline int host_flags_held(const BlockCtx *c) {
+  return c->host_flags_at == c->e->len;
 }
 
 /* Emit the out-of-line x86p_cond path recorded in `c`, if any; after the
@@ -318,6 +331,12 @@ X86pHostMem emit_host_operand(BlockCtx *c);
    access uses, the bounds check whose returned site the caller binds, and the
    host pointer for an address that passed it. */
 void emit_address_parts(BlockCtx *c, const X86pOperand *o);
+/* Dword guest register `reg` = that offset, computed in its cache register. */
+void emit_address_to_gpr(BlockCtx *c, const X86pOperand *o, int reg);
+/* Whether an access of `w` bytes needs no bounds check in this mapping, and
+   the operand for a guest address in any register there. */
+int plan_is_guarded(const MemPlan *plan, int w);
+X86pHostMem emit_guarded_operand(BlockCtx *c, X86pHostReg address);
 void emit_effective_address(BlockCtx *c, const X86pOperand *o);
 void emit_bounds_check(BlockCtx *c, int w, uint32_t insn_eip);
 void emit_host_pointer(BlockCtx *c);
