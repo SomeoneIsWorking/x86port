@@ -110,9 +110,6 @@ X86pHostXmm xmm_target(BlockCtx *c, int reg, X86pHostXmm scratch);
    kept in the slot (copied there when `value` is not the slot). */
 void xmm_store(BlockCtx *c, int reg, X86pHostXmm value);
 
-/* Guest XMM register `reg` was written in X86pCpu.xmm behind the cache. */
-void xmm_written(BlockCtx *c, int reg);
-
 /* An observation point (jit_x64_internal.h, DEFERRED WRITE-BACK): store
    every register written since the last one, so X86pCpu is exact. The
    checked build then traps unless every cached register equals memory. */
@@ -128,15 +125,13 @@ void gpr_close_loop(BlockCtx *c, const LoopPlan *plan);
 /* The most bytes gpr_write_back emits, in this build. */
 size_t gpr_write_back_bytes(void);
 
-/* Guest XMM register `reg` is about to be read from X86pCpu.xmm directly:
-   store it first if its slot holds a newer value. */
-void xmm_sync(BlockCtx *c, int reg);
-
 /* Whether `insn`, after a flag writer of `last_kind` at width `last_w` (or
    -1), may leave its register writes dirty: its lowering calls nothing, binds
    no jump and reads no register from X86pCpu without the cache (DEFERRED
    WRITE-BACK). */
-int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w);
+int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w, int flags_dead);
+/* Whether an instruction's lowering is told if its flags are dead (jit_flag_liveness.h). */
+int flags_may_die(const X86pInsn *insn);
 
 /* A position a later jump returns to: nothing is known there, of either file. */
 void gpr_forget(BlockCtx *c);

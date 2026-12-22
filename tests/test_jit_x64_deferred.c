@@ -57,7 +57,7 @@ static int g_failed;
 #define EBP_AT (LOW_AT + 0x8000u) /* MOV and SSE memory operands: [EBP - 0x80..0x7F] */
 #define STRING_AT (LOW_AT + 0x9000u)
 #define GUARD 0x10000u /* on both sides of the space */
-#define MAX_PROGRAM_INSNS 56u
+#define MAX_PROGRAM_INSNS 200u
 
 static uint8_t *g_space;
 static uint8_t g_before[LOW_BYTES];
@@ -104,6 +104,16 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
   const uint8_t xx = (uint8_t)(0xC0u | (xd << 3) | xs);
   const uint8_t disp = (uint8_t)((r >> 32) & 0xF0u);
   uint32_t k = *n;
+  if (g_side_exits != 0u && (r >> 60) == 3u) { /* JMP over bytes that are no instruction */
+    const unsigned over = 2u + ((unsigned)(r >> 24) & 7u);
+    p[k++] = 0xEBu;
+    p[k++] = (uint8_t)over;
+    for (unsigned i = 0; i < over; i += 2u) {
+      memcpy(p + k + i, "\x0F\xFF", 2u);
+    }
+    *n = k + over;
+    return 1u;
+  }
   if (g_side_exits != 0u && (r >> 60) < 3u) { /* CMP r32, r32 or nothing ; Jcc +disp */
     unsigned count = 1u;
     if ((r >> 48) & 1u) {
@@ -117,7 +127,7 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
     *n = k;
     return count;
   }
-  switch ((r >> 40) % 51u) {
+  switch ((r >> 40) % 55u) {
   case 0: /* MOV r32, imm32 */
     p[k++] = (uint8_t)(0xB8u + d);
     put_u32(p + k, (uint32_t)(r >> 3));
@@ -392,6 +402,48 @@ static unsigned put_form(uint8_t *p, uint32_t *n, uint64_t r) {
       p[k++] = (uint8_t)((3u << 6) | (s << 3) | d);
     }
     break;
+  case 50: { /* BSF, BSR or IMUL r32 or r16, r ; INC r32, ROL r32, imm8 or SHR r32, CL ; and the
+                flags of the first overwritten by an ADD, or read by a SETcc */
+    static const uint8_t kFirst[3] = {0xBCu, 0xBDu, 0xAFu};
+    if ((r >> 50) & 1u) {
+      p[k++] = 0x66u;
+    }
+    put(p, &k, (const uint8_t[]){0x0Fu, kFirst[(r >> 48) % 3u], (uint8_t)(0xC0u | (d << 3) | gpr(r >> 51))}, 3u);
+    switch ((r >> 54) % 3u) {
+    case 0:
+      p[k++] = (uint8_t)(0x40u + s);
+      break;
+    case 1:
+      put(p, &k, (const uint8_t[]){0xC1u, (uint8_t)(0xC0u | s), imm}, 3u);
+      break;
+    default:
+      put(p, &k, (const uint8_t[]){0xD3u, (uint8_t)(0xE8u | s)}, 2u);
+      break;
+    }
+    if ((r >> 56) & 1u) {
+      put(p, &k, (const uint8_t[]){0x01u, rr}, 2u);
+    } else {
+      put(p, &k, (const uint8_t[]){0x0Fu, (uint8_t)(0x90u + ((r >> 57) & 15u)), (uint8_t)(0xC0u | d)}, 3u);
+    }
+    *n = k;
+    return 3u;
+  }
+  case 52: { /* MOVQ x, m64 ; MOVD x, m32 ; MOVQ m64, x ; MOVD m32, x at [EBP + disp8], or CVTSI2SS x, m32 */
+    static const uint8_t kMove[5][2] = {{0xF3u, 0x7Eu}, {0x66u, 0x6Eu}, {0x66u, 0xD6u}, {0x66u, 0x7Eu}, {0xF3u, 0x2Au}};
+    const uint8_t *op = kMove[(r >> 48) % 5u];
+    put(p, &k, (const uint8_t[]){op[0], 0x0Fu, op[1], (uint8_t)(0x45u | (xd << 3)), disp}, 5u);
+    break;
+  }
+  case 51: /* BSF or BSR r32, [EBP + disp8], of zero half the time ; CMP r32, r32 */
+    if ((r >> 48) & 1u) {
+      put(p, &k, (const uint8_t[]){0x83u, 0x65u, disp, 0x00u}, 4u); /* AND dword [EBP + disp8], 0 */
+    }
+    put(p,
+        &k,
+        (const uint8_t[]){0x0Fu, (r >> 49) & 1u ? 0xBCu : 0xBDu, (uint8_t)(0x45u | (d << 3)), disp, 0x39u, rr},
+        6u);
+    *n = k;
+    return 2u + ((unsigned)(r >> 48) & 1u);
   default:
     if ((r >> 48) & 1u) { /* FLD1 ; FSTP ST0 */
       put(p, &k, (const uint8_t[]){0xD9u, 0xE8u, 0xDDu, 0xD8u}, 4u);
@@ -467,7 +519,7 @@ static void bound(X86pMem *mem) {
 static unsigned program(uint64_t *s, unsigned round) {
   uint32_t len = CODE_AT;
   unsigned insns = 0;
-  const unsigned forms = 2u + round % 30u;
+  const unsigned forms = round % 16u == 5u ? 150u : 2u + round % 30u;
   for (unsigned i = 0; i < forms && insns < MAX_PROGRAM_INSNS - 4u; i++) {
     insns += put_form(g_space, &len, next(s) ^ (next(s) << 32));
   }
@@ -475,8 +527,9 @@ static unsigned program(uint64_t *s, unsigned round) {
   case 0: /* PFRCP MM0, MM0: no emitter, so the block ends before it */
     memcpy(g_space + len, "\x0F\x0F\xC0\x96", 4u);
     break;
-  case 1: /* JMP +16 */
+  case 1: /* JMP +16: followed in a chaining translation, whose block ends at the marker there */
     memcpy(g_space + len, "\xE9\x10\x00\x00\x00", 5u);
+    memcpy(g_space + len + 21u, "\x0F\x0F\xC0\x96", 4u);
     insns++;
     break;
   default: { /* Jcc +16, half the time right after a compare, whose flags the host still holds */
@@ -568,9 +621,10 @@ static void test_deferred_writes_match_the_interpreter(void) {
       x86p_jit_chain_reset(chain);
     }
     /* Past a closing Jcc that was a side exit too, the block stops at the marker behind it. */
-    const X86pJitExit want = !left && (round % 3u == 0u || (round % 3u == 2u && g_side_exits != 0u))
-                                 ? kX86pJitExitUnsupported
-                                 : kX86pJitExitBlockEnd;
+    const X86pJitExit want =
+        !left && (round % 3u == 0u || (round % 3u == 1u && chained) || (round % 3u == 2u && g_side_exits != 0u))
+            ? kX86pJitExitUnsupported
+            : kX86pJitExitBlockEnd;
     g_checks++;
     if (st != kX86pStepOk || got != want || !same(&ci, &cj) || memcmp(g_interp, g_space + LOW_AT, LOW_BYTES) != 0) {
       g_failed++;
@@ -629,6 +683,32 @@ static void test_fault_delivering_mappings_store_every_write(void) {
   mem.guard_above = 16u;
   CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
   CHECK(blk.deferred_writes == 0u);
+  jit_x64_harness_code_free(code, 65536);
+}
+
+/* BSF ; INC ; SHR by CL ; IMUL ; CMP: each keeps some of the old flags, and the
+   CMP overwrites them all, so nothing but the CMP is recorded and nothing calls. */
+static void test_flag_records_die_across_forms_that_keep_some(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  CHECK(code != NULL);
+  if (!code) {
+    return;
+  }
+  static const uint8_t kProgram[] = {
+      0x0Fu, 0xBCu, 0xC1u, 0x42u, 0xD3u, 0xEBu, 0x0Fu, 0xAFu, 0xF7u, 0x39u, 0xD0u, 0x0Fu, 0x0Fu, 0xC0u, 0x96u};
+  memcpy(g_space + CODE_AT, kProgram, sizeof kProgram);
+  const X86pMem mem = whole_space(16u);
+  X86pJitBlock blk;
+  char reason[192] = {0};
+  CHECK(jit_x64_harness_translate(&mem, CODE_AT, code, 65536, &blk, reason, sizeof reason) == kX86pJitOk);
+  CHECK(blk.insns == 5u);
+  CHECK(blk.deferred_writes == 4u);
+  const uint8_t *bytes = (const uint8_t *)blk.entry;
+  unsigned kinds = 0u;
+  for (size_t i = 0; i + 3u <= blk.host_bytes; i++) {
+    kinds += bytes[i] == 0x66u && bytes[i + 1u] == 0xC7u && bytes[i + 2u] == 0x43u;
+  }
+  CHECK(kinds == 1u);
   jit_x64_harness_code_free(code, 65536);
 }
 
@@ -930,6 +1010,8 @@ int main(void) {
   test_fault_delivering_mappings_store_every_write();
   printf("test_flag_records_die_across_memory_moves\n");
   test_flag_records_die_across_memory_moves();
+  printf("test_flag_records_die_across_forms_that_keep_some\n");
+  test_flag_records_die_across_forms_that_keep_some();
   printf("test_shifts_and_proven_conditions_defer\n");
   test_shifts_and_proven_conditions_defer();
   printf("test_a_branch_after_its_compare_reads_no_record\n");

@@ -193,8 +193,19 @@ static int move_is_emittable(const X86pInsn *insn) {
   return 0;
 }
 
-/* MOVQ and MOVD as the host's own: a load into the register zeroes every byte above the moved
-   ones, and a store reads the slot narrowly, which forwards. */
+/* The host form that moves `bytes` low bytes of an XMM register to memory, or eight from its high
+   half: MOVD, MOVQ, MOVHPS. */
+static void emit_low_store(BlockCtx *c, X86pHostMem mem, int reg, int bytes, int high) {
+  const X86pHostXmm value = xmm_load(c, reg, kX64Xmm0);
+  if (high) {
+    x86p_emit_sse_m(c->e, 0u, 0x17u, value, mem);
+  } else {
+    x86p_emit_sse_m(c->e, 0x66u, bytes == 8 ? 0xD6u : 0x7Eu, value, mem);
+  }
+}
+
+/* MOVQ and MOVD as the host's own, in the cache registers: a load or a register move zeroes every
+   byte above the moved ones. */
 static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   const int quad = insn->simd != kX86pSimdMovd;
@@ -202,38 +213,32 @@ static void emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   if (d->kind == kX86pOperandMem || s->kind == kX86pOperandMem) {
     mem = emit_mem_operand_w(c, d->kind == kX86pOperandMem ? d : s, pc, quad ? 8 : 4);
   }
-  if (xmm(s)) {
-    xmm_sync(c, s->reg); /* read from X86pCpu.xmm below */
+  if (d->kind == kX86pOperandMem) {
+    emit_low_store(c, mem, s->reg, quad ? 8 : 4, 0);
+    return;
   }
   if (!xmm(d)) {
-    const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16;
-    if (quad) {
-      x86p_emit_load64(c->e, kX64Rsi, CPU_REG, from);
-      x86p_emit_store64_m(c->e, mem, kX64Rsi);
-    } else if (d->kind == kX86pOperandMem) {
-      x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from);
-      x86p_emit_store32_m(c->e, mem, kX64Rsi);
-    } else {
-      x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from);
-      gpr_store(c, d->reg, kX64Rsi, 4);
-    }
+    const X86pHostXmm from = xmm_load(c, s->reg, kX64Xmm0);
+    const X86pHostReg value = gpr_target(c, d->reg, kX64Rsi);
+    x86p_emit_sse_rr(c->e, 0x66u, 0x7Eu, (uint8_t)from, (X86pHostXmm)value, 0, 0u);
+    gpr_store(c, d->reg, value, 4);
     return;
   }
   if (s->kind == kX86pOperandMem) {
-    if (quad) {
-      x86p_emit_packed_ps(c->e, kX64Xorps, kX64Xmm0, kX64Xmm0);
-      x86p_emit_half_load_m(c->e, kX64Movlps, kX64Xmm0, mem);
-    } else {
-      x86p_emit_movss_load_m(c->e, kX64Xmm0, mem); /* zeroes lanes 1-3 */
-    }
+    const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
+    x86p_emit_sse_m(c->e, quad ? 0xF3u : 0x66u, quad ? 0x7Eu : 0x6Eu, value, mem);
+    xmm_store(c, d->reg, value);
   } else if (quad) {
-    x86p_emit_movups_load(c->e, kX64Xmm1, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16);
-    x86p_emit_sse_rr(c->e, 0xF3u, 0x7Eu, kX64Xmm0, kX64Xmm1, 0, 0u); /* movq xmm0, xmm1 */
+    const X86pHostXmm from = xmm_load(c, s->reg, kX64Xmm1);
+    const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
+    x86p_emit_sse_rr(c->e, 0xF3u, 0x7Eu, value, from, 0, 0u);
+    xmm_store(c, d->reg, value);
   } else {
-    gpr_load(c, kX64Rsi, s->reg, 4);
-    x86p_emit_movd_xmm_r32(c->e, kX64Xmm0, kX64Rsi);
+    const X86pHostReg from = gpr_source(c, s->reg, kX64Rsi);
+    const X86pHostXmm value = xmm_target(c, d->reg, kX64Xmm0);
+    x86p_emit_movd_xmm_r32(c->e, value, from);
+    xmm_store(c, d->reg, value);
   }
-  x86p_emit_movups_store(c->e, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16, kX64Xmm0);
 }
 
 /* CVTSI2SS xmm, r/m32; CVTSS2SI and CVTTSS2SI r32, xmm/m32; COMISS and UCOMISS xmm, xmm/m32. The
@@ -263,41 +268,37 @@ static int scalar_convert_is_emittable(const X86pInsn *insn) {
 static void emit_scalar_convert(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   X86pEmit *e = c->e;
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
+  X86pHostMem mem = x86p_host_mem(HOSTPTR_REG, 0);
   if (s->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, s, pc, 4);
-  }
-  /* Both operands are read from X86pCpu.xmm, and CVTSI2SS merges into it. */
-  if (xmm(s)) {
-    xmm_sync(c, s->reg);
-  }
-  if (xmm(d)) {
-    xmm_sync(c, d->reg);
+    mem = emit_mem_operand_w(c, s, pc, 4);
   }
   if (insn->simd == kX86pSimdCvtsi2ss) {
-    const int32_t dst = (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16;
+    X86pHostReg from = kX64Rsi;
     if (s->kind == kX86pOperandMem) {
-      x86p_emit_load32(e, kX64Rsi, HOSTPTR_REG, 0);
+      x86p_emit_load32_m(e, from, mem);
     } else {
-      gpr_load(c, kX64Rsi, s->reg, 4);
+      from = gpr_source(c, s->reg, from);
     }
-    x86p_emit_movups_load(e, kX64Xmm0, CPU_REG, dst);
-    x86p_emit_sse_rr(e, 0xF3u, 0x2Au, kX64Xmm0, (X86pHostXmm)kX64Rsi, 0, 0u); /* lanes 1-3 kept */
-    x86p_emit_movups_store(e, CPU_REG, dst, kX64Xmm0);
+    const X86pHostXmm value = xmm_load(c, d->reg, kX64Xmm0);
+    x86p_emit_sse_rr(e, 0xF3u, 0x2Au, value, (X86pHostXmm)from, 0, 0u); /* lanes 1-3 kept */
+    xmm_store(c, d->reg, value);
     return;
   }
-  /* The scalar operand into XMM1's lane 0: the compares and conversions read no other lane. */
+  /* The scalar operand's lane 0: the compares and conversions read no other lane. */
+  X86pHostXmm source = kX64Xmm1;
   if (s->kind == kX86pOperandMem) {
-    x86p_emit_movss_load(e, kX64Xmm1, HOSTPTR_REG, 0);
+    x86p_emit_movss_load_m(e, source, mem);
   } else {
-    x86p_emit_movss_load(e, kX64Xmm1, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16);
+    source = xmm_load(c, s->reg, source);
   }
   if (insn->simd == kX86pSimdCvtss2si || insn->simd == kX86pSimdCvttss2si) {
-    x86p_emit_sse_rr(e, 0xF3u, insn->simd == kX86pSimdCvttss2si ? 0x2Cu : 0x2Du, kX64Rsi, kX64Xmm1, 0, 0u);
-    gpr_store(c, d->reg, kX64Rsi, 4);
+    const X86pHostReg value = gpr_target(c, d->reg, kX64Rsi);
+    x86p_emit_sse_rr(e, 0xF3u, insn->simd == kX86pSimdCvttss2si ? 0x2Cu : 0x2Du, (uint8_t)value, source, 0, 0u);
+    gpr_store(c, d->reg, value, 4);
     return;
   }
-  x86p_emit_movss_load(e, kX64Xmm0, CPU_REG, (int32_t)offsetof(X86pCpu, xmm) + d->reg * 16);
-  x86p_emit_sse_rr(e, 0, insn->simd == kX86pSimdComiss ? 0x2Fu : 0x2Eu, kX64Xmm0, kX64Xmm1, 0, 0u);
+  const X86pHostXmm left = xmm_load(c, d->reg, kX64Xmm0);
+  x86p_emit_sse_rr(e, 0, insn->simd == kX86pSimdComiss ? 0x2Fu : 0x2Eu, left, source, 0, 0u);
   /* LAHF puts SF ZF AF PF CF in AH; the compare cleared SF and AF. */
   x86p_emit_byte(e, 0x9Fu);
   x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rax, 8u);
@@ -417,16 +418,10 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   }
   if (move_is_emittable(insn)) {
     emit_move(c, insn, pc);
-    if (xmm(&insn->operand[0])) {
-      xmm_written(c, insn->operand[0].reg);
-    }
     return;
   }
   if (scalar_convert_is_emittable(insn)) {
     emit_scalar_convert(c, insn, pc);
-    if (insn->simd == kX86pSimdCvtsi2ss) {
-      xmm_written(c, insn->operand[0].reg);
-    }
     return;
   }
   if (mask_is_emittable(insn)) {
@@ -454,7 +449,6 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
    * waits for them to reach the cache; on the Dead Zone route those stalls
    * were the hottest instructions in translated code. Every form here moves
    * bits without interpreting them, so the host instruction is the guest's.
-   * A store to guest memory still reads the slot narrowly, which forwards.
    *
    * The operands come from the XMM cache (jit_x64_gpr.h): the source first,
    * from guest memory into XMM1 or from its host register, then the
@@ -503,15 +497,7 @@ void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
       x86p_emit_movups_store_m(c->e, mem, xmm_load(c, s->reg, kX64Xmm0));
       return;
     }
-    /* MOVSS m32, MOVLPS m64 and MOVHPS m64, from X86pCpu.xmm, stored first if
-       the slot is newer. */
-    xmm_sync(c, s->reg);
-    const int32_t from = (int32_t)offsetof(X86pCpu, xmm) + s->reg * 16 + (insn->simd == kX86pSimdMovhps ? 8 : 0);
-    const int32_t words = insn->simd == kX86pSimdMovss ? 1 : 2;
-    for (int32_t k = 0; k < words; k++) {
-      x86p_emit_load32(c->e, kX64Rsi, CPU_REG, from + 4 * k);
-      x86p_emit_store32_m(c->e, x86p_host_mem_offset(mem, 4 * k), kX64Rsi);
-    }
+    emit_low_store(c, mem, s->reg, insn->simd == kX86pSimdMovss ? 4 : 8, insn->simd == kX86pSimdMovhps);
     return;
   }
   if (insn->simd == kX86pSimdMovaps) {

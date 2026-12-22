@@ -52,18 +52,6 @@ static void say(char *buf, unsigned len, const char *fmt, ...) {
   va_end(ap);
 }
 
-/* ---- where things live in X86pCpu --------------------------------------- */
-
-/*
- * Offsets are taken from the real struct, never written down as constants. A
- * hardcoded offset keeps working until a field is added above it, and then the
- * emitted code silently reads a different register than the canonical CPU
- * layout requires.
- */
-static int32_t eip_off(void) {
-  return (int32_t)offsetof(X86pCpu, eip);
-}
-
 /* ---- can this instruction be emitted? ----------------------------------- */
 
 /*
@@ -706,10 +694,6 @@ static void emit_prologue(X86pEmit *e) {
   x86p_jit_abi_emit_enter(e, X86P_JIT_HOST_ABI, CPU_REG);
 }
 
-static void emit_restore_host_frame(X86pEmit *e) {
-  x86p_jit_abi_emit_leave(e, X86P_JIT_HOST_ABI, CPU_REG);
-}
-
 /* ---- translation --------------------------------------------------------- */
 
 X86pJitStatus x86p_jit_translate(const X86pMem *mem,
@@ -873,9 +857,31 @@ static X86pJitStatus translate(const X86pMem *mem,
       break;
     }
 
+    if (is_followed_jump(&ctx, &insn)) {
+      pc += insn.length + insn.operand[0].imm;
+      count++;
+      continue;
+    }
+
+    /* What the dead-flag scan needs, as the emit loop stands at this instruction. */
+    const X86pJitFlagScan flag_scan = {mem,
+                                       eip,
+                                       boundary,
+                                       boundary_user,
+                                       count,
+                                       MAX_INSNS,
+                                       e.len + ctx.fault_tail_bytes + side_tail_bytes(&ctx) + flush_bytes +
+                                           X87_FLUSH_BYTES,
+                                       code_cap,
+                                       can_emit,
+                                       plan_defers_writes(&ctx.plan)};
+
+    /* Whether what this instruction does to the flags is overwritten unread. */
+    const int flags_dead = flags_may_die(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
+
     /* Anything but a deferring instruction is an observation point, and so
        is a mirror flush, which calls. */
-    ctx.lazy_insn = ctx.lazy && insn_defers_writes(&ctx, &insn, last_kind, last_w);
+    ctx.lazy_insn = ctx.lazy && insn_defers_writes(&ctx, &insn, last_kind, last_w, flags_dead);
     const int loop_back =
         loop && is_relative_branch(&insn) && is_loop_back(&ctx, &insn, pc, last_kind, last_w, code_cap - reserved);
     if (loop_back && !loop->on) {
@@ -944,19 +950,6 @@ static X86pJitStatus translate(const X86pMem *mem,
       break;
     }
 
-    /* What the dead-flag scan needs, as the emit loop stands at this instruction. */
-    const X86pJitFlagScan flag_scan = {mem,
-                                       eip,
-                                       boundary,
-                                       boundary_user,
-                                       count,
-                                       MAX_INSNS,
-                                       e.len + ctx.fault_tail_bytes + side_tail_bytes(&ctx) + flush_bytes +
-                                           X87_FLUSH_BYTES,
-                                       code_cap,
-                                       can_emit,
-                                       plan_defers_writes(&ctx.plan)};
-
     switch (insn.op) {
     case kX86pInsnNop:
       break;
@@ -973,9 +966,11 @@ static X86pJitStatus translate(const X86pMem *mem,
       break;
     case kX86pInsnBsf:
     case kX86pInsnBsr:
-      emit_bit_scan(&ctx, &insn, pc);
-      last_kind = -1;
-      last_w = -1;
+      emit_bit_scan(&ctx, &insn, pc, flags_dead);
+      if (!flags_dead) {
+        last_kind = -1;
+        last_w = -1;
+      }
       break;
     case kX86pInsnXadd:
     case kX86pInsnCmpxchg:
@@ -1023,12 +1018,11 @@ static X86pJitStatus translate(const X86pMem *mem,
       x86p_x64_emit_cmovcc(&ctx, &insn, pc, last_kind, last_w);
       break;
     case kX86pInsnAluUnary: {
-      int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
-      int k = emit_alu_unary_inline(&ctx, &insn, last_kind, dead, pc);
+      int k = emit_alu_unary_inline(&ctx, &insn, last_kind, flags_dead, pc);
       /* NOT records no flags, so the PREVIOUS instruction is still the
          predecessor for the next one's carry-in -- and so is an INC/DEC/NEG
          whose tuple was elided: the last stored kind is what memory holds. */
-      if (k >= 0 && !dead) {
+      if (k >= 0 && !flags_dead) {
         last_kind = k;
         last_w = insn.operand[0].size;
       }
@@ -1065,11 +1059,13 @@ static X86pJitStatus translate(const X86pMem *mem,
       if (insn.operands == 1) {
         emit_mul32(&ctx, &insn, pc);
       } else {
-        emit_imul_to_register(&ctx, &insn, pc, x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length));
+        emit_imul_to_register(&ctx, &insn, pc, flags_dead);
       }
       /* The semantic owner materialises CF/OF into explicit flags. */
-      last_kind = -1;
-      last_w = -1;
+      if (!flags_dead) {
+        last_kind = -1;
+        last_w = -1;
+      }
       break;
     case kX86pInsnString:
       emit_string(&ctx, &insn, pc);
@@ -1124,25 +1120,23 @@ static X86pJitStatus translate(const X86pMem *mem,
       X86pFlagKind kind;
       int writes_dest;
       if (inline_alu_shape(insn.alu, &host, &kind, &writes_dest)) {
-        int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
-        emit_alu_inline(&ctx, &insn, host, kind, writes_dest, last_kind, dead, pc);
+        emit_alu_inline(&ctx, &insn, host, kind, writes_dest, last_kind, flags_dead, pc);
         /* A dead tuple was not stored, so the predecessor for the next
            carry-in is still the last kind actually written to memory. */
-        if (!dead) {
+        if (!flags_dead) {
           last_kind = (int)kind;
           last_w = insn.operand[0].size;
         }
       } else if (x86p_alu_is_shift(insn.alu)) {
-        int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
-        int k = emit_shift_inline(&ctx, &insn, dead, pc);
+        int k = emit_shift_inline(&ctx, &insn, flags_dead, pc);
         if (k == SHIFT_FLAGS_UNKNOWN) {
           last_kind = -1;
           last_w = -1;
-        } else if (k != SHIFT_FLAGS_UNCHANGED && !dead) {
+        } else if (k != SHIFT_FLAGS_UNCHANGED && !flags_dead) {
           last_kind = k;
           last_w = insn.operand[0].size;
         }
-      } else if (rotate_is_inline(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length)) {
+      } else if (rotate_is_inline(&insn) && flags_dead) {
         /* Nothing recorded: the predecessor for the next carry-in is unchanged. */
         emit_rotate_flags_dead(&ctx, &insn, pc);
       } else if (rotate_flags_live_is_inline(&insn, last_kind, last_w)) {
@@ -1151,11 +1145,10 @@ static X86pJitStatus translate(const X86pMem *mem,
           last_w = -1;
         }
       } else if (carry_alu_is_inline(&insn)) {
-        const int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
-        emit_carry_alu(&ctx, &insn, last_kind, dead, pc);
+        emit_carry_alu(&ctx, &insn, last_kind, flags_dead, pc);
         /* Explicit, as x86p_alu records; a dead write recorded nothing, so the
            predecessor for the next carry-in is unchanged. */
-        if (!dead) {
+        if (!flags_dead) {
           last_kind = (int)kX86pFlagsExplicit;
           last_w = -1;
         }
@@ -1219,48 +1212,7 @@ static X86pJitStatus translate(const X86pMem *mem,
   x86p_x64_emit_cond_slow_path(&ctx);
   emit_side_exits(&ctx);
 
-  /*
-   * The shared fault stub, AFTER the normal return so it is never fallen into.
-   * Each run of sites with one guest EIP lands on a trampoline that loads that
-   * EIP into FAULTPC_REG and joins the stub, so EIP lands ON the faulting
-   * instruction and a caller can deliver the correct guest fault -- without an
-   * EIP load on every access's path.
-   */
-  if (ctx.nfaults) {
-    X86pEmitSite to_stub[MAX_INSNS * 2];
-    unsigned njoin = 0;
-    unsigned f = 0;
-    while (f < ctx.nfaults) {
-      const uint32_t fault_eip = ctx.fault_eips[f];
-      const uint32_t x87 = ctx.fault_x87[f];
-      for (; f < ctx.nfaults && ctx.fault_eips[f] == fault_eip && ctx.fault_x87[f] == x87; f++) {
-        x86p_emit_bind(&e, ctx.faults[f]);
-      }
-      x87_settle(&ctx, x87);
-      x86p_emit_mov_r32_imm32(&e, FAULTPC_REG, fault_eip);
-      if (f < ctx.nfaults) {
-        to_stub[njoin++] = x86p_emit_jmp_rel32(&e);
-      }
-    }
-    for (f = 0; f < njoin; f++) {
-      x86p_emit_bind(&e, to_stub[f]);
-    }
-    x86p_emit_store32(&e, CPU_REG, eip_off(), FAULTPC_REG);
-    x86p_emit_mov_r32_imm32(&e, kX64Rax, (uint32_t)kX86pJitExitMemoryFault);
-    emit_restore_host_frame(&e);
-    x86p_emit_ret(&e);
-  }
-
-  if (ctx.ndivide_faults) {
-    unsigned f;
-    for (f = 0; f < ctx.ndivide_faults; f++) {
-      x86p_emit_bind(&e, ctx.divide_faults[f]);
-    }
-    x86p_emit_store32(&e, CPU_REG, eip_off(), FAULTPC_REG);
-    x86p_emit_mov_r32_imm32(&e, kX64Rax, (uint32_t)kX86pJitExitDivideError);
-    emit_restore_host_frame(&e);
-    x86p_emit_ret(&e);
-  }
+  emit_fault_stubs(&ctx);
   emit_tail_routines(&ctx);
 
   if (e.len - tail_start > EPILOGUE_BYTES + ctx.fault_tail_bytes + side_tail_bytes(&ctx)) {

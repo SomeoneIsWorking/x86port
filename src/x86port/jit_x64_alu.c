@@ -1001,8 +1001,22 @@ int bit_scan_is_emittable(const X86pInsn *insn) {
           (src->kind == kX86pOperandMem && !src->addr16));
 }
 
-void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
+void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc, int flags_dead) {
   const X86pOperand *dst = &insn->operand[0], *src = &insn->operand[1];
+  if (flags_dead) {
+    /* The host's own scan, and for a zero source, which it leaves unspecified,
+       the old destination (bit_ops.c x86p_bit_scan). */
+    if (src->kind == kX86pOperandMem) {
+      emit_load_w_m(c->e, kX64Rsi, emit_mem_operand_w(c, src, pc, src->size), src->size);
+    } else {
+      gpr_load(c, kX64Rsi, src->reg, src->size);
+    }
+    gpr_load(c, kX64Rdx, dst->reg, dst->size);
+    x86p_emit_bit_scan_r32_r32(c->e, insn->op == (uint8_t)kX86pInsnBsr, kX64Rax, kX64Rsi);
+    x86p_emit_cmovcc_r32_r32(c->e, (unsigned)kX86pCondZ, kX64Rax, kX64Rdx);
+    gpr_store(c, dst->reg, kX64Rax, dst->size);
+    return;
+  }
   if (src->kind == kX86pOperandMem) {
     emit_mem_prepare_w(c, src, pc, src->size);
   }

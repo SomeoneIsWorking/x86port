@@ -150,6 +150,51 @@ static void emit_chain_probe(BlockCtx *c) {
   }
 }
 
+/*
+ * The shared fault stub, AFTER the normal return so it is never fallen into.
+ * Each run of sites with one guest EIP lands on a trampoline that loads that
+ * EIP into FAULTPC_REG and joins the stub, so EIP lands ON the faulting
+ * instruction and a caller can deliver the correct guest fault -- without an
+ * EIP load on every access's path.
+ */
+void emit_fault_stubs(BlockCtx *c) {
+  if (c->nfaults) {
+    X86pEmitSite to_stub[MAX_INSNS * 2];
+    unsigned njoin = 0;
+    unsigned f = 0;
+    while (f < c->nfaults) {
+      const uint32_t fault_eip = c->fault_eips[f];
+      const uint32_t x87 = c->fault_x87[f];
+      for (; f < c->nfaults && c->fault_eips[f] == fault_eip && c->fault_x87[f] == x87; f++) {
+        x86p_emit_bind(c->e, c->faults[f]);
+      }
+      x87_settle(c, x87);
+      x86p_emit_mov_r32_imm32(c->e, FAULTPC_REG, fault_eip);
+      if (f < c->nfaults) {
+        to_stub[njoin++] = x86p_emit_jmp_rel32(c->e);
+      }
+    }
+    for (f = 0; f < njoin; f++) {
+      x86p_emit_bind(c->e, to_stub[f]);
+    }
+    x86p_emit_store32(c->e, CPU_REG, (int32_t)offsetof(X86pCpu, eip), FAULTPC_REG);
+    x86p_emit_mov_r32_imm32(c->e, kX64Rax, (uint32_t)kX86pJitExitMemoryFault);
+    x86p_jit_abi_emit_leave(c->e, X86P_JIT_HOST_ABI, CPU_REG);
+    x86p_emit_ret(c->e);
+  }
+
+  if (c->ndivide_faults) {
+    unsigned f;
+    for (f = 0; f < c->ndivide_faults; f++) {
+      x86p_emit_bind(c->e, c->divide_faults[f]);
+    }
+    x86p_emit_store32(c->e, CPU_REG, (int32_t)offsetof(X86pCpu, eip), FAULTPC_REG);
+    x86p_emit_mov_r32_imm32(c->e, kX64Rax, (uint32_t)kX86pJitExitDivideError);
+    x86p_jit_abi_emit_leave(c->e, X86P_JIT_HOST_ABI, CPU_REG);
+    x86p_emit_ret(c->e);
+  }
+}
+
 void emit_tail_routines(BlockCtx *c) {
   emit_chain_probe(c);
   x87_cache_emit_routines(c);
@@ -203,6 +248,11 @@ size_t side_tail_bytes(const BlockCtx *c) {
 int is_side_exit(const BlockCtx *c, const X86pInsn *insn, size_t room) {
   return c->chain && insn->op == (uint8_t)kX86pInsnJcc && (int32_t)insn->operand[0].imm >= 0 &&
          c->nside_exits < MAX_SIDE_EXITS && room >= side_exit_bytes() + X87_FLUSH_BYTES;
+}
+
+int is_followed_jump(const BlockCtx *c, const X86pInsn *insn) {
+  return c->chain && insn->op == (uint8_t)kX86pInsnJmp && insn->operand[0].kind == kX86pOperandImm &&
+         insn->operand[0].imm < FOLLOWED_JUMP_BYTES;
 }
 
 int is_loop_back(const BlockCtx *c, const X86pInsn *insn, uint32_t pc, int last_kind, int last_w, size_t room) {

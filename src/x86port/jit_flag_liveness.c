@@ -39,6 +39,31 @@ static int moves_only(const X86pInsn *insn) {
   }
 }
 
+/* An instruction that reads and writes flags only within them: what it leaves is
+   the old flags with some replaced, so if everything is overwritten later before
+   anything else looks, the flags before it were as dead as its own. INC and DEC
+   keep CF; a shift by CL keeps every flag at a zero count; ROL, ROR and IMUL
+   write CF and OF; BSF and BSR write ZF. RCL and RCR put CF into the value. */
+static int passes_flags_on(const X86pInsn *insn) {
+  switch (insn->op) {
+  case kX86pInsnAluUnary:
+    return insn->alu == (uint8_t)kX86pAluInc || insn->alu == (uint8_t)kX86pAluDec;
+  case kX86pInsnAlu:
+    return x86p_alu_is_shift(insn->alu) || insn->alu == (uint8_t)kX86pAluRol || insn->alu == (uint8_t)kX86pAluRor;
+  case kX86pInsnImul:
+    return insn->operands >= 2;
+  case kX86pInsnBsf:
+  case kX86pInsnBsr:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int touches_memory(const X86pInsn *insn) {
+  return insn->operand[0].kind == kX86pOperandMem || insn->operand[1].kind == kX86pOperandMem;
+}
+
 int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
   int step;
   const int steps = scan->memory_unobserved ? 16 : 8;
@@ -93,7 +118,6 @@ int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
           insn.operand[1].kind == kX86pOperandImm && (insn.operand[1].imm & 0x1Fu) != 0u) {
         return 1; /* a nonzero constant count rewrites the whole tuple */
       }
-      return 0; /* CL shift / rotate / ADC / SBB / memory ALU: may keep, read CF, or fault */
     }
     if (insn.op == (uint8_t)kX86pInsnAluUnary) {
       if (insn.alu == (uint8_t)kX86pAluNeg && (scan->memory_unobserved || insn.operand[0].kind != kX86pOperandMem)) {
@@ -103,7 +127,10 @@ int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
         pc += insn.length; /* NOT writes no flags -- transparent */
         continue;
       }
-      return 0; /* INC / DEC preserve (read) CF; memory forms can fault */
+    }
+    if (passes_flags_on(&insn) && (scan->memory_unobserved || !touches_memory(&insn))) {
+      pc += insn.length;
+      continue;
     }
     if (insn.op == (uint8_t)kX86pInsnNop || insn.op == (uint8_t)kX86pInsnLea) {
       pc += insn.length; /* LEA computes an address: no access, no flags */

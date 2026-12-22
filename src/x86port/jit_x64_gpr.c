@@ -265,14 +265,7 @@ void xmm_store(BlockCtx *c, int reg, X86pHostXmm value) {
   }
 }
 
-void xmm_written(BlockCtx *c, int reg) {
-  refresh(c);
-  c->xmm_live &= ~(1u << reg);
-  c->xmm_dirty &= ~(1u << reg);
-}
-
-void xmm_sync(BlockCtx *c, int reg) {
-  refresh(c);
+static void xmm_sync(BlockCtx *c, int reg) {
   if (c->xmm_dirty & (1u << reg)) {
     x86p_emit_movups_store(c->e, CPU_REG, xmm_off(reg), kXmmCacheReg[c->xmm_slot[reg] - 1u]);
     c->xmm_dirty &= ~(1u << reg);
@@ -365,7 +358,12 @@ void gpr_close_loop(BlockCtx *c, const LoopPlan *plan) {
   load_planned(c, plan);
 }
 
-int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w) {
+int flags_may_die(const X86pInsn *insn) {
+  return insn->op == (uint8_t)kX86pInsnAlu || insn->op == (uint8_t)kX86pInsnAluUnary ||
+         insn->op == (uint8_t)kX86pInsnImul || insn->op == (uint8_t)kX86pInsnBsf || insn->op == (uint8_t)kX86pInsnBsr;
+}
+
+int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w, int flags_dead) {
   X86pHostAlu host;
   X86pFlagKind kind;
   int writes_dest;
@@ -385,9 +383,17 @@ int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, i
     return 1;
   case kX86pInsnAlu:
     /* A shift by a constant is inline with no branch; by CL it joins a
-       zero-count path after its write. */
+       zero-count path after its write, unless its flags are dead. */
     return inline_alu_shape(insn->alu, &host, &kind, &writes_dest) ||
-           (x86p_alu_is_shift(insn->alu) && insn->operand[1].kind == kX86pOperandImm);
+           (x86p_alu_is_shift(insn->alu) &&
+            (insn->operand[1].kind == kX86pOperandImm ||
+             (flags_dead && insn->operand[0].kind == kX86pOperandReg && insn->operand[0].size == 4))) ||
+           (flags_dead && rotate_is_inline(insn));
+  case kX86pInsnImul:
+    return flags_dead && insn->operands >= 2; /* else a helper */
+  case kX86pInsnBsf:
+  case kX86pInsnBsr:
+    return flags_dead;
   case kX86pInsnSetcc:
   case kX86pInsnCmovcc:
     /* Only a condition read inline off a proven kind: a guard joins and a
@@ -396,7 +402,8 @@ int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, i
   case kX86pInsnAluUnary:
     /* INC and DEC compute the carry-in, which calls after an unknown or
        shift predecessor. */
-    return insn->alu == (uint8_t)kX86pAluNeg || insn->alu == (uint8_t)kX86pAluNot || carry_in_is_inline(last_kind);
+    return insn->alu == (uint8_t)kX86pAluNeg || insn->alu == (uint8_t)kX86pAluNot || flags_dead ||
+           carry_in_is_inline(last_kind);
   case kX86pInsnSimd:
     return simd_bits_is_emittable(insn) && insn->simd != (uint8_t)kX86pSimdEmms;
   default:

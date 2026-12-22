@@ -421,6 +421,16 @@ void x86p_emit_shufps(X86pEmit *e, X86pHostXmm dst, X86pHostXmm src, uint8_t imm
   put(e, imm);
 }
 
+void x86p_emit_sse_m(X86pEmit *e, uint8_t prefix, uint8_t op, X86pHostXmm reg, X86pHostMem m) {
+  if (prefix != 0u) {
+    put(e, prefix);
+  }
+  rex_m(e, 0, (X86pHostReg)reg, &m);
+  put(e, 0x0Fu);
+  put(e, op);
+  modrm_m(e, (X86pHostReg)reg, &m);
+}
+
 void x86p_emit_sse_rr(X86pEmit *e, uint8_t prefix, uint8_t op, uint8_t reg, X86pHostXmm rm, int has_imm, uint8_t imm) {
   if (prefix != 0u) {
     put(e, prefix);
@@ -455,6 +465,13 @@ void x86p_emit_test_r32_imm32(X86pEmit *e, X86pHostReg a, uint32_t imm) {
   put(e, 0xF7u);
   put(e, (uint8_t)(0xC0u | ((unsigned)a & 7u)));
   put32(e, imm);
+}
+
+void x86p_emit_bit_scan_r32_r32(X86pEmit *e, int reverse, X86pHostReg dst, X86pHostReg src) {
+  rex(e, 0, dst, src);
+  put(e, 0x0Fu);
+  put(e, reverse ? 0xBDu : 0xBCu);
+  modrm_reg(e, dst, src);
 }
 
 void x86p_emit_cmovcc_r32_r32(X86pEmit *e, unsigned cc, X86pHostReg dst, X86pHostReg src) {

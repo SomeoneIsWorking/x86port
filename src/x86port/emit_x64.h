@@ -320,6 +320,8 @@ void x86p_emit_shufps(X86pEmit *e, X86pHostXmm dst, X86pHostXmm src, uint8_t imm
 /* [prefix] 0F op /r, imm8 when has_imm: the SSE2 packed-integer forms, whose ModRM reg field is a
    register or an opcode extension (`reg`) and whose rm is an XMM register. A zero prefix emits none. */
 void x86p_emit_sse_rr(X86pEmit *e, uint8_t prefix, uint8_t op, uint8_t reg, X86pHostXmm rm, int has_imm, uint8_t imm);
+/* The same encodings with a memory operand: [prefix] [REX] 0F op /reg. */
+void x86p_emit_sse_m(X86pEmit *e, uint8_t prefix, uint8_t op, X86pHostXmm reg, X86pHostMem m);
 
 /* movd xmm, r32: the register's 32 bits into lane 0, the rest zeroed. */
 void x86p_emit_movd_xmm_r32(X86pEmit *e, X86pHostXmm dst, X86pHostReg src);
@@ -341,6 +343,8 @@ void x86p_emit_test_r32_imm32(X86pEmit *e, X86pHostReg a, uint32_t imm);
  * bug this avoids rather than manages. `cc` is the host encoding's condition
  * number, which is the same numbering X86pCond uses.
  */
+/* bsf or bsr dst, src: ZF where src is zero, and dst then unspecified. */
+void x86p_emit_bit_scan_r32_r32(X86pEmit *e, int reverse, X86pHostReg dst, X86pHostReg src);
 void x86p_emit_cmovcc_r32_r32(X86pEmit *e, unsigned cc, X86pHostReg dst, X86pHostReg src);
 
 /* <alu> r32, [base + disp] */

@@ -368,6 +368,12 @@ void x86p_jit_engine_set_dispatch(X86pJitEngine *e, X86pJitDispatchFn fn, void *
  * block translated at a boundary address (such blocks are cached GUARDED), and
  * at the stop address. `fn` is called once per x86p_jit_engine_run.
  *
+ * The run stops at the stop address where a block is ENTERED there, which a RET,
+ * a CALL or an indirect jump to it always does. Code that runs into it in line,
+ * past a branch not taken or through a short forward jump, may be one block that
+ * goes on: a stop is an address the guest returns to, not a breakpoint. One of
+ * those belongs to the boundary predicate.
+ *
  * Refused (returns 0, with `reason`) when an intercept predicate is installed
  * without a boundary predicate, and when blocks are already cached: those
  * were never checked against the boundary predicate, so nothing marks the

@@ -106,13 +106,12 @@
  * MOVZX, MOVSX, LEA, XCHG, PUSH, POP and LEAVE, NOP, CDQ, CWDE, BSWAP, the inline
  * ALU forms, a shift by a constant, INC, DEC, NEG and NOT where the carry-in
  * is inline, SETcc and CMOVcc where the condition is read inline off a
- * proven flag kind, and the SIMD forms emit_simd_bits lowers but EMMS. Any
- * other instruction but a side exit's Jcc is an observation point: gpr_write_back runs before it, so it and anything it
- * calls find X86pCpu exact. The block end writes back before its exit; a
- * branch is an observation point itself. A lowering that reads a register's
- * X86pCpu slot (MOVD, MOVQ, the scalar conversions, a MOVSS, MOVLPS or MOVHPS
- * store) first stores that one register (xmm_sync); a narrow GPR store first
- * stores its whole register.
+ * proven flag kind, with their flags dead a shift by CL, ROL, ROR, IMUL, BSF
+ * and BSR, and the SIMD forms emit_simd_bits lowers but EMMS. Any other
+ * instruction but a side exit's or a loop's branch is an observation point:
+ * gpr_write_back runs before it, so it and anything it calls find X86pCpu
+ * exact. The block end writes back before its exit; a branch is an observation
+ * point itself. A narrow GPR store first stores its whole register.
  *
  * THE FAIL-SAFE. Should a deferring instruction change the flow epoch (a
  * call or a bound jump) or add a fault site while a register is dirty, the
@@ -142,8 +141,10 @@
 #define X87_TOP_REG kX64R14
 #define X87_FULL_REG kX64R15
 
-/* Guest instructions per block. */
-#define MAX_INSNS 64
+/* Guest instructions per block. A cut in straight-line code stores every
+   register and loads it again, so this is past the longest runs seen (an
+   unrolled SSE transform of about 250). */
+#define MAX_INSNS 256
 
 /*
  * THE MAPPING IS BAKED IN AS CONSTANTS. A block embeds the host base, guest low
@@ -185,7 +186,12 @@ typedef struct X87Track {
  * read inline off a proven kind defers no write-back to it: the side exit
  * stores the registers that were dirty at the branch, and the block goes on
  * with them dirty.
+ *
+ * A forward JMP does not end it either: the block goes on at the target, which
+ * emits nothing. X86pJitBlock.guest_len then spans what was jumped over too, so
+ * at most FOLLOWED_JUMP_BYTES are.
  */
+#define FOLLOWED_JUMP_BYTES 1024u
 #define MAX_SIDE_EXITS 6u
 typedef struct SideExit {
   X86pEmitSite at;
@@ -362,11 +368,12 @@ void emit_side_exits(BlockCtx *c);
 size_t side_exit_bytes(void);
 
 /* What the side exits so far take after the block's own exits; and whether
-   `insn` leaves through one, or closes a loop (LOOPS), a Jcc's way out of which
+   `insn` leaves through one, is a JMP the block follows, or closes a loop (LOOPS), a Jcc's way out of which
    is a side exit too. `room` is what is left beyond a worst-case instruction
    and a whole block end. */
 size_t side_tail_bytes(const BlockCtx *c);
 int is_side_exit(const BlockCtx *c, const X86pInsn *insn, size_t room);
+int is_followed_jump(const BlockCtx *c, const X86pInsn *insn);
 int is_loop_back(const BlockCtx *c, const X86pInsn *insn, uint32_t pc, int last_kind, int last_w, size_t room);
 
 /* The loop's entry and head, and the jump back to it (LOOPS). */
@@ -538,6 +545,8 @@ void emit_epilogue_from(X86pEmit *e, X86pHostReg eip_reg, X86pJitExit exit);
 /* The routines a block's exits and x87 forms call, after its exits and fault
    stubs: the chain probe and the x87 cache's (jit_x64_x87_inline.h). */
 void emit_tail_routines(BlockCtx *c);
+/* Where the block's memory faults and divide errors land, after its exits. */
+void emit_fault_stubs(BlockCtx *c);
 
 /* The block's exits to a next guest EIP: chained through a slot of
    `c->chain` when the translation has one (jit_chain.h), otherwise the plain
@@ -639,7 +648,8 @@ void emit_double_shift(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 int bit_is_emittable(const X86pInsn *insn);
 void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 int bit_scan_is_emittable(const X86pInsn *insn);
-void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+/* BSF and BSR: the host's own where `flags_dead`, with nothing recorded. */
+void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc, int flags_dead);
 int exchange_rmw_is_emittable(const X86pInsn *insn);
 void emit_exchange_rmw(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 void emit_cmpxchg8b(BlockCtx *c, const X86pInsn *insn, uint32_t pc);

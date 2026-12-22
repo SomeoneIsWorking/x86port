@@ -50,6 +50,19 @@ static int g_test_failed;
 #define GUEST_SIZE 262144u
 
 static uint8_t g_guest[GUEST_SIZE];
+
+/* A block beyond the forward jumps a backend goes on through (jit_x64_internal.h,
+   SIDE EXITS), so that JMP rel32 there and back makes two blocks. */
+#define FAR_BLOCK 0x800u
+
+/* JMP rel32 at offset `at`, to offset `to`. */
+static void put_jmp(uint32_t at, uint32_t to) {
+  const uint32_t rel = to - (at + 5u);
+  g_guest[at] = 0xE9u;
+  for (unsigned i = 0; i < 4u; i++) {
+    g_guest[at + 1u + i] = (uint8_t)(rel >> (8u * i));
+  }
+}
 static uint8_t g_saved[GUEST_SIZE];
 
 static X86pMem guest_mem(void) {
@@ -1129,23 +1142,25 @@ static void test_chained_blocks_agree_with_the_interpreter(void) {
 }
 
 /*
- *   0: EB 00   JMP 2
- *   2: EB FC   JMP 0      <- a cycle no dispatch interrupts once linked
- *   4: EB FE   JMP 4
+ *   0:          JMP FAR_BLOCK
+ *   FAR_BLOCK:  JMP 0      <- a cycle no dispatch interrupts once linked
+ *   8: EB FE    JMP 8
  */
 static void test_a_chained_cycle_keeps_the_budget_the_stop_and_invalidation(void) {
-  static const uint8_t prog[] = {0xEB, 0x00, 0xEB, 0xFC, 0xEB, 0xFE};
   X86pMem mem = guest_mem();
   ContractIntercept policy = {GUEST_BASE + 0x1000u, 0u};
   uint32_t no_stop = 0xFFFFFFF0u;
-  uint32_t stop_at_second = GUEST_BASE + 2u;
+  uint32_t stop_at_second = GUEST_BASE + FAR_BLOCK;
   X86pCpu cpu;
   X86pJitEngine *eng;
   X86pJitEngineStats st;
   char reason[256];
 
   memset(g_guest, 0x90, sizeof g_guest);
-  memcpy(g_guest, prog, sizeof prog);
+  put_jmp(0u, FAR_BLOCK);
+  put_jmp(FAR_BLOCK, 0u);
+  g_guest[8] = 0xEB;
+  g_guest[9] = 0xFE;
   eng = chain_engine(&mem, &policy, reason);
   if (!eng) {
     return;
@@ -1157,7 +1172,7 @@ static void test_a_chained_cycle_keeps_the_budget_the_stop_and_invalidation(void
   x86p_jit_engine_stats(eng, &st);
   CHECK(st.blocks_entered == 1001u);
   check_chained(st.blocks_chained, 990u);
-  CHECK(cpu.eip == GUEST_BASE + 2u); /* 1001 entries: +0 first, so +2 is next */
+  CHECK(cpu.eip == GUEST_BASE + FAR_BLOCK); /* 1001 entries: +0 first, so the far one is next */
 
   /* The stop address is the dispatcher's to enter, even through a link. */
   policy.take = stop_at_second;
@@ -1177,11 +1192,11 @@ static void test_a_chained_cycle_keeps_the_budget_the_stop_and_invalidation(void
 
   /* The second block now leaves for the spin. A link still naming its old
      code would keep the run cycling between the first two. */
-  g_guest[3] = 0x00; /* JMP 4 */
-  x86p_jit_engine_invalidate(eng, GUEST_BASE + 2u, GUEST_BASE + 4u);
+  put_jmp(FAR_BLOCK, 8u);
+  x86p_jit_engine_invalidate(eng, GUEST_BASE + FAR_BLOCK, GUEST_BASE + FAR_BLOCK + 5u);
   cpu.eip = GUEST_BASE;
   CHECK(x86p_jit_engine_run(eng, &cpu, &no_stop, 100u, reason, sizeof reason) == kX86pRunBudget);
-  CHECK(cpu.eip == GUEST_BASE + 4u);
+  CHECK(cpu.eip == GUEST_BASE + 8u);
   x86p_jit_engine_destroy(eng);
 }
 
@@ -2112,14 +2127,12 @@ static void test_a_block_that_re_enters_itself_is_counted_and_a_chain_is_not(voi
    * block just left. A self-exit lowering would not remove one of these, and
    * the counter must say so rather than report the loop it can see.
    *
-   *   +0: JMP +2   (to +4, skipping the NOP padding)
-   *   +4: JMP -6   (back to +0)
+   *   +0:         JMP FAR_BLOCK
+   *   FAR_BLOCK:  JMP +0
    */
   memset(g_guest, 0x90, sizeof g_guest);
-  g_guest[0] = 0xEB;
-  g_guest[1] = 0x02;
-  g_guest[4] = 0xEB;
-  g_guest[5] = 0xFA;
+  put_jmp(0u, FAR_BLOCK);
+  put_jmp(FAR_BLOCK, 0u);
 
   reason[0] = '\0';
   eng = x86p_jit_engine_create(&mem, 1u << 16, 256u, reason, sizeof reason);
@@ -2146,11 +2159,11 @@ static void test_a_block_that_re_enters_itself_is_counted_and_a_chain_is_not(voi
   /*
    * THE OTHER ANSWER, and the reason this is a sample rather than a census:
    * the two-block chain alternates, so the last entry is whichever of the two
-   * the budget stopped on -- +4 here, not the entry address the run started
+   * the budget stopped on -- the far one here, not the entry address the run started
    * at. A field that always reported where the run began would pass the spin
    * above and be useless.
    */
-  CHECK(chain_last == GUEST_BASE + 4u);
+  CHECK(chain_last == GUEST_BASE + FAR_BLOCK);
 
   printf("    self-loop %llu of %llu re-entered at 0x%08x; two-block chain %llu of %llu, last 0x%08x\n",
          (unsigned long long)spin.blocks_reentered,
@@ -2178,10 +2191,8 @@ static void test_a_backend_that_records_no_successors_reads_as_unrecorded(void) 
 
   /* The two-block chain again: every entry is a real dispatch. */
   memset(g_guest, 0x90, sizeof g_guest);
-  g_guest[0] = 0xEB;
-  g_guest[1] = 0x02;
-  g_guest[4] = 0xEB;
-  g_guest[5] = 0xFA;
+  put_jmp(0u, FAR_BLOCK);
+  put_jmp(FAR_BLOCK, 0u);
 
   reason[0] = '\0';
   eng = x86p_jit_engine_create(&mem, 1u << 16, 256u, reason, sizeof reason);

@@ -21,16 +21,19 @@
  * AND, OR, XOR, TEST), a SHL/SHR/SAR by a nonzero constant, or NEG, each with
  * register/immediate operands: those overwrite every EFLAGS bit and cannot
  * fault. It stops -- conservatively "not dead" -- at the first thing that
- * could read flags (Jcc, INC/DEC which preserve CF, ADC/SBB, a helper), could
+ * could read flags (Jcc, ADC/SBB, a helper), could
  * fault mid-block and expose a stale tuple (any memory operand), or ends the
  * block (branch, ret, unsupported, interception point, unmapped). Register
- * moves, LEA, NOT and NOPs are transparent and scanned through.
+ * moves, LEA, NOT and NOPs are transparent and scanned through, and so are the
+ * forms that keep some of the old flags beside the ones they write (INC, DEC, a
+ * shift by CL, ROL, ROR, IMUL, BSF, BSR): the overwrite that makes the flags
+ * before them dead makes theirs dead too.
  *
  * Safety of the carry-in: the block's LAST flag writer is never dead (the scan
  * from it hits the block boundary), so it always stores. If ITS predecessor was
  * elided, its carry_in is computed from an older kind -- but a wrong carry_in is
- * only observable for kind Inc/Dec, and the predecessor of an Inc/Dec is never
- * elided (this scan returns 0 at Inc/Dec). cpu_compare.c states the matching
+ * only observable for kind Inc/Dec, and the predecessor of an Inc/Dec is
+ * elided only where the Inc/Dec's own record is. cpu_compare.c states the matching
  * rule for the differential.
  *
  * The killer must be an instruction this block will ACTUALLY EMIT: `count`
