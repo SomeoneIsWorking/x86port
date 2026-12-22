@@ -382,46 +382,6 @@ insn_fit(const BlockCtx *c, size_t *insn_start, size_t *tail_mark, uint32_t pc, 
 }
 
 /*
- * Whether an instruction leaves the host-stack x87 mirror in place.
- *
- * The mirror must be empty wherever the block calls out or exits, since a call
- * finds the host x87 stack empty under both ABIs and the next block starts
- * with none. It need not be empty anywhere else: nothing but an x87 form reads
- * the register file between two instructions, and a memory fault stores and
- * empties the host stack in the shared stub. So the instructions whose
- * emitters never call keep it, and the integer work between two x87 forms no
- * longer costs the second one a reload. INC and DEC are among them because
- * their one possible call, the carry-in after an unknown predecessor, empties
- * the mirror itself before it calls.
- */
-static int keeps_x87_mirror(const X86pInsn *insn) {
-  X86pHostAlu host;
-  X86pFlagKind kind;
-  int writes_dest;
-  switch (insn->op) {
-  case kX86pInsnX87:
-  case kX86pInsnMov:
-  case kX86pInsnMovzx:
-  case kX86pInsnMovsx:
-  case kX86pInsnLea:
-  case kX86pInsnNop:
-  case kX86pInsnPush:
-  case kX86pInsnPop:
-  case kX86pInsnXchg:
-  case kX86pInsnCdq:
-  case kX86pInsnCwde:
-  case kX86pInsnBswap:
-  case kX86pInsnLeave:
-  case kX86pInsnAluUnary:
-    return 1;
-  case kX86pInsnAlu:
-    return inline_alu_shape(insn->alu, &host, &kind, &writes_dest) || x86p_alu_is_shift(insn->alu);
-  default:
-    return 0;
-  }
-}
-
-/*
  * PUSH and POP.
  *
  * The stack is ordinary guest memory, so both go through the same bounds check
@@ -793,7 +753,9 @@ static X86pJitStatus translate(const X86pMem *mem,
     gpr_check(&ctx); /* the checked build's, charged to no instruction */
     insn_start = e.len;
     tail_mark = ctx.fault_tail_bytes;
-    if (e.len + ctx.fault_tail_bytes + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + flush_bytes > code_cap) {
+    if (e.len + ctx.fault_tail_bytes + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + flush_bytes +
+            (count ? X87_FLUSH_BYTES : 0u) >
+        code_cap) {
       break;
     }
 
@@ -847,12 +809,13 @@ static X86pJitStatus translate(const X86pMem *mem,
     /* Anything but a deferring instruction is an observation point, and so
        is a mirror flush, which calls. */
     ctx.lazy_insn = ctx.lazy && insn_defers_writes(&ctx, &insn, last_kind, last_w);
-    if (!ctx.lazy_insn || (!keeps_x87_mirror(&insn) && ctx.x87_depth)) {
+    if (!ctx.lazy_insn || (!x87_insn_keeps_mirror(&insn) && x87_track_word(&ctx))) {
       gpr_write_back(&ctx);
-      insn_start = e.len;
-      tail_mark = ctx.fault_tail_bytes;
     }
-    x87_cache_before(&ctx, &insn, keeps_x87_mirror(&insn));
+    x87_cache_before(&ctx, &insn, x87_insn_keeps_mirror(&insn));
+    insn_start = e.len;
+    tail_mark = ctx.fault_tail_bytes;
+    ctx.next_eip = pc + insn.length;
     const unsigned epoch_before = block_flow_epoch(&e);
     const unsigned faults_before = ctx.nfaults + ctx.ndivide_faults;
     const unsigned dirty_before = ctx.gpr_dirty | ctx.xmm_dirty;
@@ -900,7 +863,7 @@ static X86pJitStatus translate(const X86pMem *mem,
                                        boundary_user,
                                        count,
                                        MAX_INSNS,
-                                       e.len + ctx.fault_tail_bytes + flush_bytes,
+                                       e.len + ctx.fault_tail_bytes + flush_bytes + X87_FLUSH_BYTES,
                                        code_cap,
                                        can_emit,
                                        plan_defers_writes(&ctx.plan)};
@@ -1156,10 +1119,10 @@ static X86pJitStatus translate(const X86pMem *mem,
   }
   if (!terminated) {
     gpr_write_back(&ctx); /* the block end is an observation point */
+    x87_cache_flush(&ctx);
   }
   tail_start = e.len;
   if (!terminated) {
-    x87_cache_flush(&ctx);
     emit_block_end(&ctx, pc, exit);
   }
 
@@ -1178,9 +1141,11 @@ static X86pJitStatus translate(const X86pMem *mem,
     unsigned f = 0;
     while (f < ctx.nfaults) {
       const uint32_t fault_eip = ctx.fault_eips[f];
-      for (; f < ctx.nfaults && ctx.fault_eips[f] == fault_eip; f++) {
+      const uint32_t x87 = ctx.fault_x87[f];
+      for (; f < ctx.nfaults && ctx.fault_eips[f] == fault_eip && ctx.fault_x87[f] == x87; f++) {
         x86p_emit_bind(&e, ctx.faults[f]);
       }
+      x87_settle(&ctx, x87);
       x86p_emit_mov_r32_imm32(&e, FAULTPC_REG, fault_eip);
       if (f < ctx.nfaults) {
         to_stub[njoin++] = x86p_emit_jmp_rel32(&e);
@@ -1189,7 +1154,6 @@ static X86pJitStatus translate(const X86pMem *mem,
     for (f = 0; f < njoin; f++) {
       x86p_emit_bind(&e, to_stub[f]);
     }
-    x87_cache_spill(&ctx);
     x86p_emit_store32(&e, CPU_REG, eip_off(), FAULTPC_REG);
     x86p_emit_mov_r32_imm32(&e, kX64Rax, (uint32_t)kX86pJitExitMemoryFault);
     emit_restore_host_frame(&e);

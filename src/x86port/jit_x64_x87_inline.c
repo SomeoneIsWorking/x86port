@@ -2,31 +2,13 @@
  * jit_x64_x87_inline.c -- see jit_x64_x87_inline.h.
  *
  * Register roles inside one inline sequence. Nothing here survives the guest
- * instruction, and no call is made, so every caller-saved register is free
- * except HOSTPTR_REG while a prepared memory operand is still to be read:
+ * instruction, and no call is made but the mirror's loader, so every
+ * caller-saved register is free except HOSTPTR_REG while a prepared memory
+ * operand is still to be read. RAX and RCX are the only ones the forms and
+ * the mirror use.
  *
- *   RAX  physical index
- *   RCX  tag byte / operand bits under test / a slot the mirror reloads
- *   RDX  destination register slot:  [RDX + reg0_off()] is ST(dst)
- *   RSI  destination tag slot:       [RSI + tag0_off()] is its tag
- *   RDI  source register slot, for a source the mirror does not hold
- *
- * and across the block, while BlockCtx.x87_regs_live:
- *
- *   R14  TOP, as memory holds it
- *   R15  occupancy relative to TOP: bit k is set when ST(k) holds a value,
- *        and the byte is repeated four times so that a 32-bit rotate is the
- *        byte's own rotate
- *
- * A tag byte records only whether a register is occupied (x87.h), so a write
- * stores kTagValid and never classifies the value it wrote.
- *
- * THE HOST x87 STACK holds the mirror (jit_x64_x87_inline.h) and nothing else,
- * at most X87_MIRROR_MAX deep: one host register always stays free, because
- * storing a register the mirror does not pop duplicates it first and the
- * divisor guard pushes a zero. Every guard is emitted before the sequence changes the host stack or
- * any guest state, so a slow path starts from the guest state the helper
- * expects.
+ * Every guard is emitted before the sequence changes the host stack or any
+ * guest state, so a slow path starts from the guest state the helper expects.
  */
 #include "jit_x64_x87_inline.h"
 #include "jit_x64_gpr.h"
@@ -38,43 +20,16 @@
 
 #include <stddef.h>
 #include <stdint.h>
-
-#if (defined(__x86_64__) || defined(_M_X64)) && X86P_EXACT_LONG_DOUBLE
-/* The host executes x87 itself and the register file holds its ten-byte
-   objects at a sixteen-byte stride, which the index scaling below assumes. */
-#define X87_INLINE_HOST 1
-_Static_assert(sizeof(X86pX87Reg) == 16, "x87 register slots are addressed as index << 4");
-#else
-#define X87_INLINE_HOST 0
-#endif
+#include <string.h>
 
 #if X87_INLINE_HOST
 
 #define kCcE 0x4u
 #define kCcNe 0x5u
 #define kCcP 0xAu
-#define kTagValid ((unsigned)kX86pX87TagValid)
-#define kTagEmpty ((unsigned)kX86pX87TagEmpty)
-#define X87_MIRROR_MAX 7u
-/* One occupancy bit in each byte of X87_FULL_REG. */
-#define X87_FULL_EACH_BYTE 0x01010101u
-_Static_assert((kX86pX87TagEmpty & 1) == 1 && (kX86pX87TagValid & 1) == 0,
-               "the occupancy sync reads bit 0 of each stored tag");
 
 static int32_t x87_field(size_t field) {
   return (int32_t)(offsetof(X86pCpu, x87) + field);
-}
-
-static int32_t reg0_off(void) {
-  return x87_field(offsetof(X86pX87, reg));
-}
-
-static int32_t tag0_off(void) {
-  return x87_field(offsetof(X86pX87, tag));
-}
-
-static int32_t top_off(void) {
-  return x87_field(offsetof(X86pX87, top));
 }
 
 static int32_t status_off(void) {
@@ -89,95 +44,57 @@ static int32_t census_off(void) {
   return x87_field(offsetof(X86pX87, op_census));
 }
 
-/* The mirror as the write-back routine takes it: bit k is guest ST(k)'s dirty
-   bit, and a stop bit sits at the depth. Zero for an empty mirror. */
-static unsigned mirror_state(const BlockCtx *c) {
-  return c->x87_depth ? c->x87_dirty | 1u << c->x87_depth : 0u;
-}
-
+/* A jump to the slow path from the state the sequence is in here. */
 static void note_slow(BlockCtx *c, X87Inline *fast, unsigned cc) {
-  X86pEmit *e = c->e;
-  const unsigned state = mirror_state(c);
-  if (fast->nslow == 0u) {
-    fast->spill = state;
-  } else if (fast->spill != state) {
-    fast->spill = X87_SPILL_UNKNOWN;
-  }
   if (fast->nslow >= X87_INLINE_MAX_SLOW) {
     /* A sequence with more guards than this table holds would leave one
        unbound; refuse the whole block rather than emit it. */
-    e->overflow = 1;
-    return;
-  }
-  fast->slow[fast->nslow++] = x86p_emit_jcc_rel32(e, cc);
-}
-
-/* eax = (TOP + delta) & 7 -- the physical register ST(delta) names. */
-static void emit_phys(X86pEmit *e, unsigned delta) {
-  x86p_emit_mov_r32_r32(e, kX64Rax, X87_TOP_REG);
-  if (delta & 7u) {
-    x86p_emit_alu_r32_imm32(e, kX64Add, kX64Rax, delta & 7u);
-    x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
-  }
-}
-
-/* tag = CPU + eax: [tag + tag0_off()] is that register's tag byte. */
-static void emit_tag_slot(X86pEmit *e, X86pHostReg tag) {
-  x86p_emit_mov_r32_r32(e, tag, kX64Rax);
-  x86p_emit_alu_r64_r64(e, kX64Add, tag, CPU_REG);
-}
-
-/* slot = CPU + eax * 16: [slot + reg0_off()] is that register's value. */
-static void emit_reg_slot(X86pEmit *e, X86pHostReg slot) {
-  x86p_emit_mov_r32_r32(e, slot, kX64Rax);
-  x86p_emit_shift_r32_imm8(e, kX64Shl, slot, 4u);
-  x86p_emit_alu_r64_r64(e, kX64Add, slot, CPU_REG);
-}
-
-/* Jump to the slow path unless ST(index) holds a value. */
-static void guard_occupied(BlockCtx *c, X87Inline *fast, unsigned index) {
-  x86p_emit_test_r32_imm32(c->e, X87_FULL_REG, 1u << index);
-  note_slow(c, fast, kCcE);
-}
-
-/* Jump to the slow path unless ST(7), the register a push fills, is empty:
-   the helper reports the overflow. */
-static void guard_push_slot(BlockCtx *c, X87Inline *fast) {
-  x86p_emit_test_r32_imm32(c->e, X87_FULL_REG, 1u << 7);
-  note_slow(c, fast, kCcNe);
-}
-
-/* The cache in R14 and R15 made current, from memory, where it may not be:
-   the first inline form after anything that calls out, and every slow path
-   after its helper. */
-static void regs_sync(BlockCtx *c) {
-  if (c->nx87_syncs >= sizeof c->x87_syncs / sizeof c->x87_syncs[0]) {
     c->e->overflow = 1;
     return;
   }
-  c->x87_syncs[c->nx87_syncs++] = x86p_emit_call_rel32(c->e);
-  c->x87_regs_live = 1;
+  fast->slow_state[fast->nslow] = x87_track_word(c);
+  fast->slow[fast->nslow++] = x86p_emit_jcc_rel32(c->e, cc);
 }
 
-static void regs_ensure(BlockCtx *c) {
-  if (!c->x87_regs_live) {
-    regs_sync(c);
+/* The same for a guard that proves something the code after the form relies
+   on: this path leaves the block after its helper. */
+static void note_leave(BlockCtx *c, X87Inline *fast, unsigned cc) {
+  note_slow(c, fast, cc);
+  if (fast->nslow) {
+    fast->slow_leaves[fast->nslow - 1u] = 1u;
+  }
+  fast->leaves++;
+}
+
+/* A bit no occupancy read sets: a leaving path marks R15 with it where its
+   helper sequence is shared with one that rejoins. The mark needs no undoing,
+   since the next block reads R15 again. */
+#define kLeavingMark (1u << 31)
+
+/* Whether every slow path of the form leaves the block. */
+static int only_leaves(const X87Inline *fast) {
+  return fast->leaves == fast->nslow;
+}
+
+/* Prove ST(index) occupied, or leave through the helper. */
+static void guard_occupied(BlockCtx *c, X87Inline *fast, unsigned index) {
+  const unsigned bit = x87_track_unproven(c, index);
+  if (bit) {
+    x86p_emit_test_r32_imm32(c->e, X87_FULL_REG, bit);
+    note_leave(c, fast, kCcE);
+    x87_track_prove(c, index, 1);
   }
 }
 
-/* TOP moved to EAX, which the caller stored: the cache follows. A push
-   rotates the occupancy up and fills ST(0); a pop empties ST(0) and rotates it
-   down to ST(7). */
-static void regs_pushed(X86pEmit *e) {
-  x86p_emit_mov_r32_r32(e, X87_TOP_REG, kX64Rax);
-  x86p_emit_shift_r32_imm8(e, kX64Rol, X87_FULL_REG, 1u);
-  x86p_emit_alu_r32_imm32(e, kX64Or, X87_FULL_REG, X87_FULL_EACH_BYTE);
-}
-
-static void regs_popped(X86pEmit *e) {
-  x86p_emit_mov_r32_r32(e, X87_TOP_REG, kX64Rax);
-  x86p_emit_alu_r32_imm32(e, kX64And, X87_FULL_REG, ~X87_FULL_EACH_BYTE);
-  x86p_emit_shift_r32_imm8(e, kX64Ror, X87_FULL_REG, 1u);
+/* Prove ST(7), the register a push fills, empty: the helper reports the
+   overflow. */
+static void guard_push_slot(BlockCtx *c, X87Inline *fast) {
+  const unsigned bit = x87_track_unproven(c, 7u);
+  if (bit) {
+    x86p_emit_test_r32_imm32(c->e, X87_FULL_REG, bit);
+    note_leave(c, fast, kCcNe);
+    x87_track_prove(c, 7u, 0);
+  }
 }
 
 /*
@@ -198,85 +115,80 @@ static void regs_popped(X86pEmit *e) {
  *
  * Every guard comes before the word is switched, and operand faults are taken
  * while a memory operand is prepared, also before it; so no path leaves
- * between control_enter and control_leave, which hold only the instruction.
- * D3DX's dithered surface conversion runs its whole loop under round toward
- * zero, and took the helper at every operation before this.
+ * while it is switched. D3DX's dithered surface conversion runs its whole loop
+ * under round toward zero, and took the helper at every operation before this.
+ *
+ * The form's own path only compares the two words. The instruction under a
+ * different, masked word is a second copy of it, among the slow paths, which
+ * comes back to the first one's end.
  */
 #define kX87ExceptionMasks 0x3Fu
 
-static void guard_host_control(BlockCtx *c, X87Inline *fast) {
+static void emit_host_op(X86pEmit *e, HostOp op) {
+  if (op.memory) {
+    x86p_emit_x87_m(e, op.opcode, op.field, HOSTPTR_REG, 0);
+  } else {
+    x86p_emit_x87_reg(e, op.opcode, op.field);
+  }
+}
+
+static HostOp register_op(unsigned opcode, unsigned second) {
+  const HostOp op = {0u, (uint8_t)opcode, (uint8_t)second};
+  return op;
+}
+
+static HostOp memory_op(unsigned opcode, unsigned digit) {
+  const HostOp op = {1u, (uint8_t)opcode, (uint8_t)digit};
+  return op;
+}
+
+/* The one host instruction of a form, which rounds by the guest's control
+   word. Clobbers RCX and the host flags. */
+static void controlled_op(BlockCtx *c, X87Inline *fast, HostOp op) {
   X86pEmit *e = c->e;
-  X86pEmitSite same;
   x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, control_off());
   x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, c->host_state);
-  same = x86p_emit_jcc_rel32(e, kCcE);
+  fast->control = x86p_emit_jcc_rel32(e, kCcNe);
+  fast->control_state = x87_track_word(c);
+  emit_host_op(e, op);
+  fast->control_op = op;
+  fast->control_resume = x86p_emit_here(e);
+  fast->controlled = 1;
+}
+
+/* Its copy, after the form's own path. */
+static void emit_controlled_copy(BlockCtx *c, X87Inline *fast) {
+  X86pEmit *e = c->e;
+  x86p_emit_bind(e, fast->control);
   x86p_emit_alu_r32_imm32(e, kX64And, kX64Rcx, kX87ExceptionMasks);
   x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, kX87ExceptionMasks);
-  note_slow(c, fast, kCcNe);
-  x86p_emit_bind(e, same);
-}
-
-/* The guest's control word loaded for the next host instruction, when it is
-   not the host's. Clobbers RCX and the host flags. */
-static void control_enter(BlockCtx *c) {
-  X86pEmit *e = c->e;
-  X86pEmitSite same;
-  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, control_off());
-  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, c->host_state);
-  same = x86p_emit_jcc_rel32(e, kCcE);
+  if (fast->nslow >= X87_INLINE_MAX_SLOW) {
+    e->overflow = 1;
+    return;
+  }
+  fast->slow_state[fast->nslow] = fast->control_state;
+  fast->slow[fast->nslow++] = x86p_emit_jcc_rel32(e, kCcNe);
   x86p_emit_x87_m(e, 0xD9u, 5u, CPU_REG, control_off()); /* fldcw */
-  x86p_emit_bind(e, same);
-}
-
-/* The host's control word back, after control_enter's instruction. The guest
-   word is unchanged by it, so the same comparison says whether it was
-   switched. Clobbers RCX and the host flags. */
-static void control_leave(BlockCtx *c) {
-  X86pEmit *e = c->e;
-  X86pEmitSite same;
-  x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, control_off());
-  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rcx, c->host_state);
-  same = x86p_emit_jcc_rel32(e, kCcE);
+  emit_host_op(e, fast->control_op);
   x86p_emit_mov_r32_imm32(e, kX64Rcx, c->host_state);
   x86p_emit_push_r64(e, kX64Rcx);
   x86p_emit_x87_m(e, 0xD9u, 5u, kX64Rsp, 0); /* fldcw [rsp] */
   x86p_emit_pop_r64(e, kX64Rcx);
-  x86p_emit_bind(e, same);
+  x86p_emit_bind_to(e, x86p_emit_jmp_rel32(e), fast->control_resume);
 }
 
 /* The op census counts inside x86p_x87_arith_raw; while one is armed every
-   operation goes there, or the instrument would silently under-report. */
+   operation goes there, or the instrument would silently under-report. Nothing
+   arms one inside a run, so a block asks once. */
 static void guard_census_disarmed(BlockCtx *c, X87Inline *fast) {
   X86pEmit *e = c->e;
+  if (c->x87_census_off) {
+    return;
+  }
   x86p_emit_load32(e, kX64Rax, CPU_REG, census_off());
   x86p_emit_alu_r32_mem(e, kX64Or, kX64Rax, CPU_REG, census_off() + 4);
-  note_slow(c, fast, kCcNe);
-}
-
-/* The register whose tag byte is at [tag] is now occupied. */
-static void emit_occupied(X86pEmit *e, X86pHostReg tag) {
-  x86p_emit_store8_imm(e, tag, tag0_off(), (uint8_t)kTagValid);
-}
-
-/* One pop: ST(0) becomes empty and TOP moves up. Emitted only where ST(0) is
-   known to hold a value, which is x86p_x87_pop's own fault-free case. The host
-   side of the pop is the caller's. */
-static void emit_pop(X86pEmit *e) {
-  emit_phys(e, 0u);
-  emit_tag_slot(e, kX64Rcx);
-  x86p_emit_store8_imm(e, kX64Rcx, tag0_off(), (uint8_t)kTagEmpty);
-  x86p_emit_alu_r32_imm32(e, kX64Add, kX64Rax, 1u);
-  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
-  x86p_emit_store8_reg(e, CPU_REG, top_off(), kX64Rax);
-  regs_popped(e);
-}
-
-static void fld_ext80(X86pEmit *e, X86pHostReg slot) {
-  x86p_emit_x87_m(e, 0xDBu, 5u, slot, reg0_off());
-}
-
-static void fstp_ext80(X86pEmit *e, X86pHostReg slot) {
-  x86p_emit_x87_m(e, 0xDBu, 7u, slot, reg0_off());
+  note_leave(c, fast, kCcNe);
+  c->x87_census_off = 1;
 }
 
 /* FLD / FILD of a prepared guest operand. Every width here widens exactly. */
@@ -285,145 +197,6 @@ static void fld_guest(X86pEmit *e, int w, int integer) {
     x86p_emit_x87_m(e, w == 4 ? 0xDBu : 0xDFu, w == 8 ? 5u : 0u, HOSTPTR_REG, 0);
   } else {
     x86p_emit_x87_m(e, w == 4 ? 0xD9u : 0xDDu, 0u, HOSTPTR_REG, 0);
-  }
-}
-
-static void host_fld_st(X86pEmit *e, unsigned i) {
-  x86p_emit_x87_reg(e, 0xD9u, (uint8_t)(0xC0u + i));
-}
-
-static void host_pop(X86pEmit *e) {
-  x86p_emit_x87_reg(e, 0xDDu, 0xD8u); /* fstp st(0) */
-}
-
-/* Store host ST(i) into the guest register at [slot]; the host stack is left
-   as it was. x87 has no non-popping ten-byte store. For a register the mirror
-   does not hold, whose value only memory has. */
-static void write_through(X86pEmit *e, unsigned host_index, X86pHostReg slot) {
-  host_fld_st(e, host_index);
-  fstp_ext80(e, slot);
-}
-
-/* The store_pop and loader routines address guest registers from TOP in R14.
-   The mirror is only filled by forms that made the cache current, and it is
-   emptied before anything that makes the cache stale, so a call with the cache
-   stale is a lowering defect: refuse the block. */
-static int regs_live_for_routine(BlockCtx *c) {
-  if (!c->x87_regs_live) {
-    c->e->overflow = 1;
-  }
-  return c->x87_regs_live;
-}
-
-/* Call the block's store_pop routine: host ST(0) into guest ST(ECX)'s slot,
-   popped. */
-static void call_store_pop(BlockCtx *c, unsigned guest_index) {
-  if (!regs_live_for_routine(c)) {
-    return;
-  }
-  if (c->nx87_store_pops >= sizeof c->x87_store_pops / sizeof c->x87_store_pops[0]) {
-    c->e->overflow = 1; /* an unbound call would jump anywhere; refuse the block */
-    return;
-  }
-  x86p_emit_mov_r32_imm32(c->e, kX64Rcx, guest_index);
-  c->x87_store_pops[c->nx87_store_pops++] = x86p_emit_call_rel32(c->e);
-}
-
-/* Call the block's spill routine: every value on the host stack stored to its
-   guest register, and the host stack left empty. */
-static void call_spill(BlockCtx *c) {
-  if (c->nx87_spills >= sizeof c->x87_spills / sizeof c->x87_spills[0]) {
-    c->e->overflow = 1;
-    return;
-  }
-  c->x87_spills[c->nx87_spills++] = x86p_emit_call_rel32(c->e);
-}
-
-/* Call the block's write_back routine for a mirror whose state is `state`
-   (mirror_state). */
-static void call_write_back(BlockCtx *c, unsigned state) {
-  if (!regs_live_for_routine(c)) {
-    return;
-  }
-  if (c->nx87_write_backs >= sizeof c->x87_write_backs / sizeof c->x87_write_backs[0]) {
-    c->e->overflow = 1;
-    return;
-  }
-  x86p_emit_mov_r32_imm32(c->e, kX64Rcx, state);
-  c->x87_write_backs[c->nx87_write_backs++] = x86p_emit_call_rel32(c->e);
-}
-
-/* Host ST(i) now holds guest ST(i)'s value and the register file does not. */
-static void mirror_dirty(BlockCtx *c, unsigned host_index) {
-  c->x87_dirty |= 1u << host_index;
-}
-
-/* The host push this sequence just made mirrors guest ST(0), a new value. */
-static void mirror_pushed(BlockCtx *c) {
-  c->x87_depth++;
-  c->x87_dirty = (c->x87_dirty << 1) | 1u;
-  c->x87_used = 1;
-}
-
-/* Host ST(0) popped. A value only the host had is dropped with it: a popped
-   register is tagged empty, reading it is a stack fault, and only an FSAVE
-   image could show what it held -- which the port does not keep (see
-   X86pX87 in x87.h). */
-static void mirror_pop(BlockCtx *c) {
-  host_pop(c->e);
-  c->x87_dirty >>= 1;
-  c->x87_depth--;
-}
-
-/*
- * Host ST(0..depth-1) = guest ST(0..depth-1), read from the register file into
- * an empty host stack. The loads are the block's shared loader, called with the
- * depth in ECX: a reload inline was about 25 bytes per register at every
- * rebuild, which put a single x87 instruction past twice the per-instruction
- * code budget, and a loader unrolled per depth was most of the block tail.
- */
-static void mirror_load(BlockCtx *c, unsigned depth) {
-  c->x87_depth = depth;
-  c->x87_dirty = 0u;
-  if (depth == 0u) {
-    return;
-  }
-  c->x87_used = 1;
-  if (!regs_live_for_routine(c)) {
-    return;
-  }
-  if (c->nx87_loads >= sizeof c->x87_loads / sizeof c->x87_loads[0]) {
-    c->e->overflow = 1; /* an unbound call would jump anywhere; refuse the block */
-    return;
-  }
-  x86p_emit_mov_r32_imm32(c->e, kX64Rcx, depth);
-  c->x87_loads[c->nx87_loads++] = x86p_emit_call_rel32(c->e);
-}
-
-/* Guest ST(0..depth-1) mirrored. The host stack can only grow at its top, so
-   a deeper mirror is rebuilt from the register file, which is complete. */
-static void mirror_ensure(BlockCtx *c, unsigned depth) {
-  if (c->x87_depth >= depth) {
-    return;
-  }
-  x87_cache_flush(c);
-  mirror_load(c, depth);
-}
-
-/* Room for one push: a full mirror lets go of its deepest value, storing it
-   first when only the host has it. FFREE leaves that host register empty,
-   which is where the host's own push lands. Called after the push has moved
-   TOP in memory, so host ST(6) is guest ST(7) there. */
-static void mirror_make_room(BlockCtx *c) {
-  const unsigned deepest = X87_MIRROR_MAX - 1u;
-  if (c->x87_depth == X87_MIRROR_MAX) {
-    if (c->x87_dirty & (1u << deepest)) {
-      host_fld_st(c->e, deepest);
-      call_store_pop(c, deepest + 1u);
-    }
-    x86p_emit_x87_reg(c->e, 0xDDu, (uint8_t)(0xC0u + deepest)); /* ffree st(6) */
-    c->x87_dirty &= ~(1u << deepest);
-    c->x87_depth--;
   }
 }
 
@@ -537,41 +310,48 @@ static void zero_compare_scratch(X86pEmit *e) {
   x86p_emit_mov_r32_imm32(e, kX64Rcx, 0u);
 }
 
-/* `pops` guest pops of values the mirror holds, and their host pops. The host
-   pop stores from TOP in memory, so it goes first. */
+/* `pops` pops of values the mirror holds. */
 static void pop_mirrored(BlockCtx *c, unsigned pops) {
   while (pops--) {
-    mirror_pop(c);
-    emit_pop(c->e);
+    x86p_emit_x87_reg(c->e, 0xDDu, 0xD8u); /* fstp st(0) */
+    x87_mirror_popped(c);
+    x87_track_pop(c);
   }
 }
 
 static void finish_fast(BlockCtx *c, X87Inline *fast) {
-  fast->done = x86p_emit_jmp_rel32(c->e);
-  fast->depth = c->x87_depth;
-  fast->dirty = c->x87_dirty;
   fast->emitted = 1;
   c->x87_kept = 1;
+  if (!fast->nslow && !fast->controlled) {
+    return; /* nothing to go around */
+  }
+  fast->epoch = block_flow_epoch(c->e);
+  fast->done = x86p_emit_jmp_rel32(c->e);
+  if (fast->controlled) {
+    emit_controlled_copy(c, fast);
+  }
 }
 
-/* More dirty values than this go through the write_back routine, which
-   bounds the sequence to one call. */
-#define X87_FLUSH_INLINE_STORES 2u
+/* What the translator has proven for the code after a form whose slow path
+   leaves the block: the path past `done` then comes from the form's own path
+   alone, whatever the slow path clobbered. */
+static void save_proofs(BlockCtx *c, X87Inline *fast) {
+  const unsigned epoch = fast->epoch;
+  fast->gpr_live = c->gpr_epoch == epoch ? c->gpr_live : 0u;
+  fast->xmm_live = c->gpr_epoch == epoch ? c->xmm_live : 0u;
+  fast->membase = c->membase_live && c->membase_epoch == epoch;
+  fast->flag_word = c->flag_word_known && c->flag_word_epoch == epoch;
+}
 
-/* Store the dirty values of a mirror in `state` (mirror_state) and pop it,
-   inline or through the routine. The host stack is empty after this. */
-static void write_back(BlockCtx *c, unsigned state) {
-  unsigned guest_index;
-  if (__builtin_popcount(state) - 1 > (int)X87_FLUSH_INLINE_STORES) {
-    call_write_back(c, state);
-    return;
-  }
-  for (guest_index = 0u; state > 1u; guest_index++, state >>= 1) {
-    if (state & 1u) {
-      call_store_pop(c, guest_index);
-    } else {
-      host_pop(c->e);
-    }
+static void restore_proofs(BlockCtx *c, const X87Inline *fast) {
+  const unsigned now = block_flow_epoch(c->e);
+  c->gpr_live = fast->gpr_live;
+  c->xmm_live = fast->xmm_live;
+  c->gpr_epoch = now;
+  c->membase_live = fast->membase;
+  c->membase_epoch = now;
+  if (fast->flag_word) {
+    c->flag_word_epoch = now;
   }
 }
 #endif /* X87_INLINE_HOST */
@@ -599,239 +379,55 @@ uint32_t x87_inline_set_host_control(uint32_t control) {
 }
 
 static void begin(X87Inline *fast) {
-  fast->emitted = 0;
-  fast->nslow = 0;
-  fast->depth = 0;
-  fast->dirty = 0;
-  fast->spill = 0;
+  memset(fast, 0, sizeof *fast);
 }
 
-void x87_cache_before(BlockCtx *c, const X86pInsn *insn, int keeps_mirror) {
-  if (c->x87_open && !c->x87_kept) {
-    c->x87_regs_live = 0; /* an x87 instruction's helper ran */
-  }
-  c->x87_open = insn->op == (uint8_t)kX86pInsnX87;
-  c->x87_kept = 0;
-  if (!keeps_mirror) {
-    x87_cache_flush(c);
-    c->x87_regs_live = 0;
-  }
-}
-
-void x87_cache_flush(BlockCtx *c) {
-#if X87_INLINE_HOST
-  write_back(c, mirror_state(c));
-  c->x87_depth = 0u;
-  c->x87_dirty = 0u;
-#else
-  (void)c;
-#endif
-}
-
-void x87_cache_spill(BlockCtx *c) {
-#if X87_INLINE_HOST
-  if (c->x87_used) {
-    call_spill(c);
-  }
-#else
-  (void)c;
-#endif
-}
-
-/*
- * store_pop: host ST(0) into the slot of guest ST(ECX), relative to TOP in
- * memory, and popped. Clobbers RAX; ECX survives.
- *
- * spill: store_pop for guest ST(0), ST(1), ... while the host stack holds
- * anything. The host stack holds the mirror and nothing else, so what it holds
- * IS the mirror, however deep: a fault or a slow path needs no record of the
- * depth at its site. Clobbers RAX and RCX.
- */
-#if X87_INLINE_HOST
-/*
- * write_back: ECX holds a mirror_state. Guest ST(0) upward, each host ST(0) is
- * stored through store_pop when its bit is set and popped when it is not,
- * until only the stop bit is left. The state moves to EDX, which is saved
- * because a flush inside an inline sequence can find it holding a slot, and
- * ECX counts the guest index store_pop takes.
- */
-static void emit_write_back(BlockCtx *c, size_t *entry, size_t store_pop) {
-  X86pEmit *e = c->e;
-  X86pEmitSite done;
-  X86pEmitSite clean;
-  X86pEmitSite next;
-  size_t loop;
-  *entry = x86p_emit_here(e);
-  x86p_emit_push_r64(e, kX64Rdx);
-  x86p_emit_mov_r32_r32(e, kX64Rdx, kX64Rcx);
-  x86p_emit_alu_r32_r32(e, kX64Xor, kX64Rcx, kX64Rcx);
-  loop = x86p_emit_here(e);
-  x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rdx, 1u);
-  done = x86p_emit_jcc_rel32(e, kCcE);
-  x86p_emit_mov_r32_r32(e, kX64Rax, kX64Rdx);
-  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 1u);
-  clean = x86p_emit_jcc_rel32(e, kCcE);
-  x86p_emit_bind_to(e, x86p_emit_call_rel32(e), store_pop);
-  next = x86p_emit_jmp_rel32(e);
-  x86p_emit_bind(e, clean);
-  host_pop(e);
-  x86p_emit_bind(e, next);
-  x86p_emit_alu_r32_imm32(e, kX64Add, kX64Rcx, 1u);
-  x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rdx, 1u);
-  x86p_emit_bind_to(e, x86p_emit_jmp_rel32(e), loop);
-  x86p_emit_bind(e, done);
-  x86p_emit_pop_r64(e, kX64Rdx);
-  x86p_emit_ret(e);
-}
-
-static void emit_write_back_routines(BlockCtx *c) {
-  X86pEmit *e = c->e;
-  size_t store_pop = 0u;
-  size_t spill = 0u;
-  size_t write_back_entry = 0u;
-  unsigned i;
-  if (c->nx87_store_pops || c->nx87_spills || c->nx87_write_backs) {
-    X86pEmitSite empty;
-    size_t loop;
-    store_pop = x86p_emit_here(e);
-    x86p_emit_mov_r32_r32(e, kX64Rax, X87_TOP_REG);
-    x86p_emit_alu_r32_r32(e, kX64Add, kX64Rax, kX64Rcx);
-    x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
-    x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rax, 4u);
-    x86p_emit_alu_r64_r64(e, kX64Add, kX64Rax, CPU_REG);
-    fstp_ext80(e, kX64Rax);
-    x86p_emit_ret(e);
-    if (c->nx87_write_backs) {
-      emit_write_back(c, &write_back_entry, store_pop);
-    }
-    if (c->nx87_spills) {
-      spill = x86p_emit_here(e);
-      x86p_emit_mov_r32_imm32(e, kX64Rcx, 0u);
-      loop = x86p_emit_here(e);
-      x86p_emit_x87_reg(e, 0xD9u, 0xE5u); /* fxam */
-      x86p_emit_x87_reg(e, 0xDFu, 0xE0u); /* fnstsw ax */
-      /* Empty is C3 and C0 with C2 clear. */
-      x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, X86P_X87_C3 | X86P_X87_C2 | X86P_X87_C0);
-      x86p_emit_alu_r32_imm32(e, kX64Cmp, kX64Rax, X86P_X87_C3 | X86P_X87_C0);
-      empty = x86p_emit_jcc_rel32(e, kCcE);
-      x86p_emit_bind_to(e, x86p_emit_call_rel32(e), store_pop);
-      x86p_emit_alu_r32_imm32(e, kX64Add, kX64Rcx, 1u);
-      x86p_emit_bind_to(e, x86p_emit_jmp_rel32(e), loop);
-      x86p_emit_bind(e, empty);
-      x86p_emit_ret(e);
-    }
-  }
-  for (i = 0; i < c->nx87_store_pops; i++) {
-    x86p_emit_bind_to(e, c->x87_store_pops[i], store_pop);
-  }
-  for (i = 0; i < c->nx87_spills; i++) {
-    x86p_emit_bind_to(e, c->x87_spills[i], spill);
-  }
-  for (i = 0; i < c->nx87_write_backs; i++) {
-    x86p_emit_bind_to(e, c->x87_write_backs[i], write_back_entry);
-  }
-}
-
-/*
- * The loader: guest ST(ECX-1) down to ST(0) pushed in that order, so host ST(k)
- * ends as guest ST(k). EAX walks the physical index down from TOP + depth - 1,
- * wrapping at eight; it is scaled to the sixteen-byte slot for one load and
- * back. Clobbers EAX, ECX and the flags, as every call here may.
- */
-static void emit_loader(BlockCtx *c) {
-  X86pEmit *e = c->e;
-  size_t loop;
-  size_t entry;
-  unsigned i;
-  if (!c->nx87_loads) {
-    return;
-  }
-  entry = x86p_emit_here(e);
-  x86p_emit_mov_r32_r32(e, kX64Rax, X87_TOP_REG);
-  x86p_emit_alu_r32_r32(e, kX64Add, kX64Rax, kX64Rcx);
-  loop = x86p_emit_here(e);
-  x86p_emit_alu_r32_imm32(e, kX64Sub, kX64Rax, 1u);
-  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
-  x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rax, 4u);
-  x86p_emit_alu_r64_r64(e, kX64Add, kX64Rax, CPU_REG);
-  fld_ext80(e, kX64Rax);
-  x86p_emit_alu_r64_r64(e, kX64Sub, kX64Rax, CPU_REG);
-  x86p_emit_shift_r32_imm8(e, kX64Shr, kX64Rax, 4u);
-  x86p_emit_alu_r32_imm32(e, kX64Sub, kX64Rcx, 1u);
-  x86p_emit_bind_to(e, x86p_emit_jcc_rel32(e, kCcNe), loop);
-  x86p_emit_ret(e);
-  for (i = 0; i < c->nx87_loads; i++) {
-    x86p_emit_bind_to(e, c->x87_loads[i], entry);
-  }
-}
-
-/*
- * sync: R14 = TOP and R15 = the occupancy relative to it, from memory. A
- * stored tag is kTagValid or kTagEmpty (x87.h), told apart by bit 0; one
- * multiply gathers the eight bit 0s into a byte, which is replicated and then
- * rotated so that bit k names ST(k). Clobbers RAX, RCX and the flags.
- */
-static void emit_regs_sync(BlockCtx *c) {
-  X86pEmit *e = c->e;
-  size_t entry;
-  unsigned i;
-  if (!c->nx87_syncs) {
-    return;
-  }
-  entry = x86p_emit_here(e);
-  x86p_emit_load8_zx(e, X87_TOP_REG, CPU_REG, top_off());
-  x86p_emit_load64(e, kX64Rax, CPU_REG, tag0_off());
-  x86p_emit_mov_r64_imm64(e, kX64Rcx, 0x0101010101010101u);
-  x86p_emit_alu_r64_r64(e, kX64And, kX64Rax, kX64Rcx);
-  x86p_emit_mov_r64_imm64(e, kX64Rcx, 0x0102040810204080u); /* byte k's bit 0 to bit 56 + k */
-  x86p_emit_imul_r64_r64(e, kX64Rax, kX64Rcx);
-  x86p_emit_shift_r64_imm8(e, kX64Shr, kX64Rax, 56u);
-  x86p_emit_alu_r32_imm32(e, kX64Xor, kX64Rax, 0xFFu); /* empty -> occupied */
-  x86p_emit_mov_r32_r32(e, kX64Rcx, kX64Rax);
-  x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rcx, 8u);
-  x86p_emit_alu_r32_r32(e, kX64Or, kX64Rax, kX64Rcx);
-  x86p_emit_mov_r32_r32(e, kX64Rcx, kX64Rax);
-  x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rcx, 16u);
-  x86p_emit_alu_r32_r32(e, kX64Or, kX64Rax, kX64Rcx);
-  x86p_emit_mov_r32_r32(e, kX64Rcx, X87_TOP_REG);
-  x86p_emit_shift_r32_cl(e, kX64Ror, kX64Rax);
-  x86p_emit_mov_r32_r32(e, X87_FULL_REG, kX64Rax);
-  x86p_emit_ret(e);
-  for (i = 0; i < c->nx87_syncs; i++) {
-    x86p_emit_bind_to(e, c->x87_syncs[i], entry);
-  }
-}
-#endif
-
-void x87_cache_emit_routines(BlockCtx *c) {
-#if X87_INLINE_HOST
-  emit_regs_sync(c);
-  emit_loader(c);
-  emit_write_back_routines(c);
-#else
-  (void)c;
-#endif
-}
-
-void x87_inline_begin_slow(BlockCtx *c, X87Inline *fast) {
-  unsigned i;
+int x87_inline_begin_slow(BlockCtx *c, X87Inline *fast) {
   if (!fast->emitted) {
-    return;
-  }
-  for (i = 0; i < fast->nslow; i++) {
-    x86p_emit_bind(c->e, fast->slow[i]);
+    return 1; /* the helper sequence is the whole form */
   }
 #if X87_INLINE_HOST
-  if (fast->spill == X87_SPILL_UNKNOWN) {
-    call_spill(c);
-  } else if (fast->spill) {
-    write_back(c, fast->spill);
+  {
+    X86pEmit *e = c->e;
+    X86pEmitSite joins[X87_INLINE_MAX_SLOW];
+    unsigned njoins = 0u;
+    unsigned i;
+    unsigned k;
+    if (!fast->nslow) {
+      return 0; /* a form with a second copy has its unmasked guard */
+    }
+    save_proofs(c, fast);
+    for (i = 0; i < fast->nslow; i++) {
+      const uint32_t state = fast->slow_state[i];
+      const unsigned leaving = fast->slow_leaves[i];
+      for (k = 0; k < i && (fast->slow_state[k] != state || fast->slow_leaves[k] != leaving); k++) {
+      }
+      if (k < i) {
+        continue; /* bound with that one */
+      }
+      if (i) {
+        joins[njoins++] = x86p_emit_jmp_rel32(e);
+      }
+      for (k = i; k < fast->nslow; k++) {
+        if (fast->slow_state[k] == state && fast->slow_leaves[k] == leaving) {
+          x86p_emit_bind(e, fast->slow[k]);
+        }
+      }
+      if (leaving && !only_leaves(fast)) {
+        x86p_emit_mov_r32_imm32(e, X87_FULL_REG, kLeavingMark);
+      }
+      x87_settle(c, state);
+    }
+    for (i = 0; i < njoins; i++) {
+      x86p_emit_bind(e, joins[i]);
+    }
+    /* The helper sequence runs with the host stack empty and memory complete:
+       an access in it that faults has nothing to settle. */
+    fast->after = c->x87;
+    memset(&c->x87, 0, sizeof c->x87);
   }
-  /* The helper sequence runs with the host stack empty and the register file
-     complete. */
-  c->x87_depth = 0u;
-  c->x87_dirty = 0u;
 #endif
+  return 1;
 }
 
 void x87_inline_end(BlockCtx *c, X87Inline *fast) {
@@ -839,14 +435,21 @@ void x87_inline_end(BlockCtx *c, X87Inline *fast) {
     return;
   }
 #if X87_INLINE_HOST
-  /* The helper may have moved TOP or changed a tag. */
-  regs_sync(c);
-  mirror_load(c, fast->depth);
-  /* The paths meet with the fast path's dirty set: after the slow path those
-     registers are clean, and storing a clean value again is exact. */
-  c->x87_dirty = fast->dirty;
-#endif
+  c->x87 = fast->after;
+  if (only_leaves(fast)) {
+    x87_leave(c, c->next_eip, 0);
+  } else {
+    if (fast->leaves) {
+      x86p_emit_test_r32_imm32(c->e, X87_FULL_REG, kLeavingMark);
+      x87_leave(c, c->next_eip, 1);
+    }
+    x87_track_rejoin(c);
+  }
   x86p_emit_bind(c->e, fast->done);
+  if (only_leaves(fast)) {
+    restore_proofs(c, fast);
+  }
+#endif
 }
 
 void x87_inline_load(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
@@ -856,28 +459,29 @@ void x87_inline_load(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
     X86pEmit *e = c->e;
     const X86pOperand *o = &insn->operand[0];
     const unsigned src = (unsigned)o->reg;
-    regs_ensure(c);
-    if (o->kind != kX86pOperandMem) {
-      /* FLD ST(i): the source is read BEFORE the push renumbers the stack. */
+    const int memory = o->kind == kX86pOperandMem;
+    /* ST(7) is the register the push fills: empty or occupied, FLD ST(7) faults. */
+    if (x87_track_is_overflow(c) || (!memory && (src == 7u || x87_track_is_empty(c, src)))) {
+      x87_cache_flush(c);
+      return;
+    }
+    x87_track_ensure(c);
+    if (!memory) {
       guard_occupied(c, fast, src);
-      emit_phys(e, src);
-      emit_reg_slot(e, kX64Rdi);
     }
     guard_push_slot(c, fast);
-    emit_phys(e, 7u); /* the slot a push fills: TOP - 1 */
-    emit_tag_slot(e, kX64Rsi);
-    x86p_emit_store8_reg(e, CPU_REG, top_off(), kX64Rax);
-    regs_pushed(e);
-    mirror_make_room(c);
-    if (o->kind == kX86pOperandMem) {
+    x87_mirror_make_room(c);
+    /* FLD ST(i): the source is read BEFORE the push renumbers the stack. */
+    if (memory) {
       fld_guest(e, o->size, insn->x87 == kX86pX87InsnLoadInt);
-    } else if (src < c->x87_depth) {
-      host_fld_st(e, src);
+    } else if (src < c->x87.depth) {
+      x86p_emit_x87_reg(e, 0xD9u, (uint8_t)(0xC0u + src)); /* fld st(src) */
     } else {
-      fld_ext80(e, kX64Rdi);
+      x87_slot(c, src);
+      x86p_emit_x87_m(e, 0xDBu, 5u, kX64Rax, x87_reg_disp()); /* fld tbyte */
     }
-    mirror_pushed(c);
-    emit_occupied(e, kX64Rsi);
+    x87_track_push(c);
+    x87_mirror_pushed(c);
     finish_fast(c, fast);
   }
 #else
@@ -890,7 +494,6 @@ void x87_inline_arith(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
   begin(fast);
 #if X87_INLINE_HOST
   {
-    X86pEmit *e = c->e;
     const X86pOperand *o0 = &insn->operand[0];
     const int two_op = insn->operands == 2;
     const unsigned dst = two_op ? (unsigned)o0->reg : 0u;
@@ -905,67 +508,57 @@ void x87_inline_arith(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
       /* Every encoded P form is `fop st(i), st(0)` with i > 0: the pop drops
          the source and the host's own P form does the same. Anything else, and
          an operand the mirror cannot reach, keeps the helper. */
-      if ((pops && (src != 0u || dst == 0u || pops > 1u)) || deepest >= X87_MIRROR_MAX) {
+      if ((pops && (src != 0u || dst == 0u || pops > 1u)) || deepest >= X87_MIRROR_MAX || x87_track_is_empty(c, src) ||
+          x87_track_is_empty(c, dst)) {
         x87_cache_flush(c);
         return;
       }
-      regs_ensure(c);
-      guard_host_control(c, fast);
+      x87_track_ensure(c);
       guard_census_disarmed(c, fast);
       guard_occupied(c, fast, src);
       guard_occupied(c, fast, dst);
-      mirror_ensure(c, deepest + 1u);
+      x87_mirror_ensure(c, deepest + 1u);
       if (divide) {
         guard_mirrored_nonzero(c, fast, reverse ? dst : src);
       }
-      control_enter(c);
       if (dst == 0u) {
-        x86p_emit_x87_reg(e, 0xD8u, (uint8_t)(0xC0u | (st0_field(op, reverse) << 3) | src));
-        control_leave(c);
-        mirror_dirty(c, 0u);
+        controlled_op(c, fast, register_op(0xD8u, 0xC0u | (st0_field(op, reverse) << 3) | src));
+        x87_mirror_dirty(c, 0u);
       } else if (pops) {
         /* fop st(dst), st(0) and pop: the result is host ST(dst - 1) now, and
-           guest ST(dst - 1) once the guest pop below renumbers the stack. The
-           popped ST(0) is dropped, as mirror_pop drops one. */
-        x86p_emit_x87_reg(e, 0xDEu, (uint8_t)(0xC0u | (sti_field(op, reverse) << 3) | dst));
-        control_leave(c);
-        c->x87_depth--;
-        c->x87_dirty >>= 1;
-        mirror_dirty(c, dst - 1u);
-        emit_pop(e);
+           guest ST(dst - 1) once the pop below renumbers the stack. */
+        controlled_op(c, fast, register_op(0xDEu, 0xC0u | (sti_field(op, reverse) << 3) | dst));
+        x87_mirror_popped(c);
+        x87_track_pop(c);
+        x87_mirror_dirty(c, dst - 1u);
       } else {
-        x86p_emit_x87_reg(e, 0xDCu, (uint8_t)(0xC0u | (sti_field(op, reverse) << 3) | dst));
-        control_leave(c);
-        mirror_dirty(c, dst);
+        controlled_op(c, fast, register_op(0xDCu, 0xC0u | (sti_field(op, reverse) << 3) | dst));
+        x87_mirror_dirty(c, dst);
       }
       finish_fast(c, fast);
       return;
     }
 
-    if (pops) {
+    if (pops || x87_track_is_empty(c, 0u)) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
-    guard_host_control(c, fast);
+    x87_track_ensure(c);
     guard_census_disarmed(c, fast);
     guard_occupied(c, fast, 0u);
     if (divide && !reverse) {
       guard_memory_nonzero(c, fast, o0->size, insn->x87_mem_int);
     }
-    mirror_ensure(c, 1u);
+    x87_mirror_ensure(c, 1u);
     if (divide && reverse) {
       guard_mirrored_nonzero(c, fast, 0u);
     }
     /* fop st(0), m: D8 m32 and DC m64 floats, DA m32 and DE m16 integers. */
-    control_enter(c);
-    x86p_emit_x87_m(e,
-                    insn->x87_mem_int ? (o0->size == 2 ? 0xDEu : 0xDAu) : (o0->size == 4 ? 0xD8u : 0xDCu),
-                    st0_field(op, reverse),
-                    HOSTPTR_REG,
-                    0);
-    control_leave(c);
-    mirror_dirty(c, 0u);
+    controlled_op(c,
+                  fast,
+                  memory_op(insn->x87_mem_int ? (o0->size == 2 ? 0xDEu : 0xDAu) : (o0->size == 4 ? 0xD8u : 0xDCu),
+                            st0_field(op, reverse)));
+    x87_mirror_dirty(c, 0u);
     finish_fast(c, fast);
   }
 #else
@@ -980,27 +573,24 @@ void x87_inline_store_reg(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
   {
     X86pEmit *e = c->e;
     const unsigned dst = (unsigned)insn->operand[0].reg;
-    if (insn->x87_pops > 1u) {
+    if (insn->x87_pops > 1u || x87_track_is_empty(c, 0u)) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
+    x87_track_ensure(c);
     guard_occupied(c, fast, 0u);
-    emit_phys(e, dst);
-    emit_tag_slot(e, kX64Rsi);
-    emit_reg_slot(e, kX64Rdx);
-    mirror_ensure(c, 1u);
-    if (dst != 0u && dst < c->x87_depth) {
+    x87_mirror_ensure(c, 1u);
+    if (dst != 0u && dst < c->x87.depth) {
       x86p_emit_x87_reg(e, 0xDDu, (uint8_t)(0xD0u + dst)); /* fst st(dst) */
-      mirror_dirty(c, dst);
+      x87_mirror_dirty(c, dst);
     } else if (dst != 0u) {
-      write_through(e, 0u, kX64Rdx); /* a register only memory holds */
+      /* A register only memory holds. x87 has no non-popping ten-byte store. */
+      x87_slot(c, dst);
+      x86p_emit_x87_reg(e, 0xD9u, 0xC0u);                     /* fld st(0) */
+      x86p_emit_x87_m(e, 0xDBu, 7u, kX64Rax, x87_reg_disp()); /* fstp tbyte */
     }
-    emit_occupied(e, kX64Rsi);
-    x86p_emit_alu_r32_imm32(e, kX64Or, X87_FULL_REG, X87_FULL_EACH_BYTE << dst);
-    if (insn->x87_pops) {
-      pop_mirrored(c, 1u);
-    }
+    x87_track_filled(c, dst);
+    pop_mirrored(c, insn->x87_pops);
     finish_fast(c, fast);
   }
 #else
@@ -1013,35 +603,24 @@ void x87_inline_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, 
   begin(fast);
 #if X87_INLINE_HOST
   {
-    X86pEmit *e = c->e;
     const X86pOperand *o0 = &insn->operand[0];
     const int w = o0->size;
     /* The integer stores keep the helper: their overflow answer is the
        integer indefinite with IE raised, which is not one host instruction. */
-    if (insn->x87 != kX86pX87InsnStore || (w != 4 && w != 8) || insn->x87_pops > 1u) {
+    if (insn->x87 != kX86pX87InsnStore || (w != 4 && w != 8) || insn->x87_pops > 1u || x87_track_is_empty(c, 0u)) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
-    guard_host_control(c, fast);
+    x87_track_ensure(c);
     guard_occupied(c, fast, 0u);
-    mirror_ensure(c, 1u);
-    /* Only now may the access fault: ST(0) holds a value to store. The fault
-       stub spills the mirror. */
+    x87_mirror_ensure(c, 1u);
+    /* Only now may the access fault: ST(0) holds a value to store. */
     emit_mem_prepare_w(c, o0, insn_eip, w);
-    /* fst / fstp m32 (D9 /2, /3) or m64 (DD /2, /3). A popped value only the
-       host has goes to its register too, through the ordinary pop. */
-    control_enter(c);
-    if (insn->x87_pops && !(c->x87_dirty & 1u)) {
-      x86p_emit_x87_m(e, w == 4 ? 0xD9u : 0xDDu, 3u, HOSTPTR_REG, 0);
-      control_leave(c);
-      c->x87_depth--;
-      c->x87_dirty >>= 1;
-      emit_pop(e);
-    } else {
-      x86p_emit_x87_m(e, w == 4 ? 0xD9u : 0xDDu, 2u, HOSTPTR_REG, 0);
-      control_leave(c);
-      pop_mirrored(c, insn->x87_pops);
+    /* fst / fstp m32 (D9 /2, /3) or m64 (DD /2, /3). */
+    controlled_op(c, fast, memory_op(w == 4 ? 0xD9u : 0xDDu, insn->x87_pops ? 3u : 2u));
+    if (insn->x87_pops) {
+      x87_mirror_popped(c);
+      x87_track_pop(c);
     }
     finish_fast(c, fast);
   }
@@ -1063,25 +642,26 @@ void x87_inline_register(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
     const int unary = insn->x87 == kX86pX87InsnChangeSign || insn->x87 == kX86pX87InsnAbs;
     const int exchange = insn->x87 == kX86pX87InsnExchange;
     if (!(unary || exchange || to_flags || insn->x87 == kX86pX87InsnCompare) || index >= X87_MIRROR_MAX ||
-        pops > (exchange || unary ? 0u : 2u) || (pops == 2u && index != 1u)) {
+        pops > (exchange || unary ? 0u : 2u) || (pops == 2u && index != 1u) || x87_track_is_empty(c, 0u) ||
+        (!unary && x87_track_is_empty(c, index))) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
+    x87_track_ensure(c);
     guard_occupied(c, fast, 0u);
     if (unary) {
-      mirror_ensure(c, 1u);
+      x87_mirror_ensure(c, 1u);
       x86p_emit_x87_reg(e, 0xD9u, insn->x87 == kX86pX87InsnAbs ? 0xE1u : 0xE0u); /* fabs / fchs */
-      mirror_dirty(c, 0u);
+      x87_mirror_dirty(c, 0u);
       finish_fast(c, fast);
       return;
     }
     guard_occupied(c, fast, index);
-    mirror_ensure(c, index + 1u);
+    x87_mirror_ensure(c, index + 1u);
     if (exchange) {
       x86p_emit_x87_reg(e, 0xD9u, (uint8_t)(0xC8u + index)); /* fxch st(i) */
-      mirror_dirty(c, 0u);
-      mirror_dirty(c, index);
+      x87_mirror_dirty(c, 0u);
+      x87_mirror_dirty(c, index);
       finish_fast(c, fast);
       return;
     }
@@ -1110,18 +690,15 @@ void x87_inline_fn(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
 #if X87_INLINE_HOST
   {
     X86pEmit *e = c->e;
-    if (insn->x87_fn != kX86pX87FnSqrt) {
+    if (insn->x87_fn != kX86pX87FnSqrt || x87_track_is_empty(c, 0u)) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
-    guard_host_control(c, fast);
+    x87_track_ensure(c);
     guard_occupied(c, fast, 0u);
-    mirror_ensure(c, 1u);
-    control_enter(c);
-    x86p_emit_x87_reg(e, 0xD9u, 0xFAu); /* fsqrt */
-    control_leave(c);
-    mirror_dirty(c, 0u);
+    x87_mirror_ensure(c, 1u);
+    controlled_op(c, fast, register_op(0xD9u, 0xFAu)); /* fsqrt */
+    x87_mirror_dirty(c, 0u);
     x86p_emit_x87_reg(e, 0xDFu, 0xE0u); /* fnstsw ax */
     x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, X86P_X87_C1);
     x86p_emit_load16_zx(e, kX64Rdx, CPU_REG, status_off());
@@ -1142,13 +719,13 @@ void x87_inline_compare_mem(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) 
   {
     X86pEmit *e = c->e;
     const X86pOperand *o0 = &insn->operand[0];
-    if (insn->x87_pops > 1u) {
+    if (insn->x87_pops > 1u || x87_track_is_empty(c, 0u)) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
+    x87_track_ensure(c);
     guard_occupied(c, fast, 0u);
-    mirror_ensure(c, 1u);
+    x87_mirror_ensure(c, 1u);
     zero_compare_scratch(e);
     /* The operand goes on top and FUCOMIP drops it again, so the flags compare
        the operand with ST(0): ST(0) is below it when the operand is ABOVE. */
@@ -1169,20 +746,16 @@ void x87_inline_constant(BlockCtx *c, const X86pInsn *insn, X87Inline *fast) {
 #if X87_INLINE_HOST
   {
     X86pEmit *e = c->e;
-    if (insn->x87 != kX86pX87InsnConstZero && insn->x87 != kX86pX87InsnConstOne) {
+    if ((insn->x87 != kX86pX87InsnConstZero && insn->x87 != kX86pX87InsnConstOne) || x87_track_is_overflow(c)) {
       x87_cache_flush(c);
       return;
     }
-    regs_ensure(c);
+    x87_track_ensure(c);
     guard_push_slot(c, fast);
-    emit_phys(e, 7u); /* the slot a push fills: TOP - 1 */
-    emit_tag_slot(e, kX64Rsi);
-    x86p_emit_store8_reg(e, CPU_REG, top_off(), kX64Rax);
-    regs_pushed(e);
-    mirror_make_room(c);
+    x87_mirror_make_room(c);
     x86p_emit_x87_reg(e, 0xD9u, insn->x87 == kX86pX87InsnConstZero ? 0xEEu : 0xE8u); /* fldz / fld1 */
-    mirror_pushed(c);
-    emit_occupied(e, kX64Rsi);
+    x87_track_push(c);
+    x87_mirror_pushed(c);
     finish_fast(c, fast);
   }
 #else

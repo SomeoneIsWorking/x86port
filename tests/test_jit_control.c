@@ -156,7 +156,11 @@ static int compare_one_success_result(
   CHECK(block.guest_len == instruction_len);
   CHECK(block.stopper != NULL && strcmp(block.stopper, "PFRCP") == 0);
   exit = x86p_jit_enter(&block, &jit);
-  CHECK(exit == kX86pJitExitUnsupported);
+  /* An x87 stack fault leaves the block after its instruction, before the
+     refused one is met (jit_x64_x87_mirror.h). */
+  CHECK(exit == kX86pJitExitUnsupported ||
+        (exit == kX86pJitExitBlockEnd && fixture->before[initial.eip - fixture->mem.lo] >= 0xD8u &&
+         fixture->before[initial.eip - fixture->mem.lo] <= 0xDFu));
   CHECK(x86p_cpu_diff(&oracle, &jit, NULL, NULL) == 0u);
   CHECK(memcmp(fixture->expected, fixture->guest, sizeof fixture->guest) == 0);
   if (flags_unchanged) {

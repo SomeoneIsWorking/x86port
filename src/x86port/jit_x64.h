@@ -104,17 +104,16 @@ const char *x86p_jit_status_name(X86pJitStatus s);
  * cannot fit. Below this, x86p_jit_translate refuses with kX86pJitOutOfSpace;
  * at or above it, a block of at least one instruction always comes back.
  */
-#define X86P_JIT_WORST_CASE_INSN_BYTES 384u
+#define X86P_JIT_WORST_CASE_INSN_BYTES 448u
 /* The block tail, bounded by its parts rather than by what a corpus happened
-   to reach: the x87 mirror's last stores and pops (at most 34 bytes), the
-   normal exit (a chained exit is about 90 bytes on Win64), the two fault stubs
-   (about 25 each), the one out-of-line x86p_cond path a Jcc's inline condition
-   can need (a Jcc ends its block, so there is never more than one; about 30
-   bytes, and then its two exits are the instruction's own), and the x87
-   mirror's loader and write-back routines (153 bytes with all four), and the
-   routine that reads the TOP and occupancy cache back from memory (about 75),
-   and the chain probe that exits missing their slot jump to (about 125, with
-   12 more per exit to reach it; jit_chain.h). That is about 575.
+   to reach: the normal exit (a chained exit is about 90 bytes on Win64), the
+   two fault stubs (about 25 each), the one out-of-line x86p_cond path a Jcc's
+   inline condition can need (a Jcc ends its block, so there is never more than
+   one; about 30 bytes, and then its two exits are the instruction's own), the
+   x87 record's loader, settle and leave routines (jit_x64_x87_mirror.h; about
+   280 with all three), and the chain probe that exits missing their slot jump
+   to (about 125, with 12 more per exit to reach it; jit_chain.h). That is about
+   600. What an instruction adds to the tail, a fault trampoline, is its own.
 
    Both numbers are enforced, not trusted, by both native backends:
    x86p_jit_translate refuses a block in which one instruction, or the tail,
@@ -122,13 +121,13 @@ const char *x86p_jit_status_name(X86pJitStatus s);
    instruction bound had drifted to 224 while forms emitted up to 303 bytes,
    which nothing noticed because a budget is only exceeded near the end of a
    buffer; the tail bound was once passed by the game at 337 bytes while no
-   test corpus reached 200. The largest instruction is a CALL through
-   base + index * 4 + disp32 with a leaf site (jit_leaf_sites.h): its memory
-   read, the return address push, the site's check and refill call, and two
-   exits come to 379 bytes, the case
-   test_the_widest_indirect_call_fits_with_its_site translates. Before sites
-   the largest was 321 bytes (an x87 form with its guards, a slow path that
-   writes two values back, and its helper sequence). */
+   test corpus reached 200. The largest instruction is the
+   first x87 store of a block that keeps guest memory at a high address: the
+   read of TOP and the tags, the operand's address twice, the guards and the
+   helper sequence come to 407 bytes. A CALL through base + index * 4 + disp32
+   with a leaf site (jit_leaf_sites.h) comes to 379: its memory read, the
+   return address push, the site's check and refill call, and two exits, the
+   case test_the_widest_indirect_call_fits_with_its_site translates. */
 #define X86P_JIT_EPILOGUE_BYTES 640u
 /* The frame the block opens before its first instruction: at most eight
    pushes, the stack adjustment and the CPU pointer move -- 19 bytes on Win64;

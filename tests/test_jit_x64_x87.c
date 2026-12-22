@@ -52,6 +52,26 @@ typedef struct Case {
   int census;
 } Case;
 
+/* The cases in which a guard sends the block out early (run_the_rest). */
+static const char *const kLeavingCases[] = {
+    "store from an empty stack to a bad address",
+    "an unordered register compare",
+    "arithmetic on an empty stack",
+    "empty source register",
+    "push onto a full stack",
+    "a slow path inside a chain",
+    "a slow path with four dirty values",
+    "an empty register after pushes and a pop",
+    "an empty register after the cache is read back",
+    "a square root of an empty register",
+    "unordered and empty flag compares",
+    "compare against an empty stack",
+    "armed census",
+    "register moves at the stack's edges",
+};
+/* Whether the case run now is one; the block must then leave, and only then may. */
+static int g_leaves;
+
 static void fail(const char *name, const char *what) {
   g_failed++;
   printf("    FAIL %s: %s\n", name, what);
@@ -114,6 +134,57 @@ static int same_x87(const Case *k, const X86pCpu *a, const X86pCpu *b) {
    of its 32-bit layout, is all ones. FNSTENV masks exceptions, so the
    environment is loaded back; EMMS then empties the stack for the next case
    whatever the answer was. */
+static int host_x87_empty(void);
+
+/*
+ * The rest of a case whose block left early. A guard on a stack fault or on an
+ * armed census runs its instruction's helper and leaves the block at the next
+ * one (jit_x64_x87_mirror.h), so only such a case, one of kLeavingCases, may take
+ * more than one block.
+ */
+static X86pJitExit run_the_rest(const Case *k,
+                                const X86pMem *mem,
+                                X86pCpu *cj,
+                                void *code,
+                                X86pJitExit exit_code,
+                                X86pJitExit ok_exit,
+                                uint32_t end) {
+  uint32_t left = k->insns;
+  int left_early = 0;
+  while (exit_code == kX86pJitExitBlockEnd && cj->eip > GUEST_BASE && cj->eip < end && left--) {
+    X86pJitBlock rest;
+    char reason[192];
+    g_checks++;
+    left_early = 1;
+    if (!g_leaves) {
+      fail(k->name, "the block left early");
+      break;
+    }
+    if (jit_x64_harness_translate(mem, cj->eip, code, 65536, &rest, reason, sizeof reason) != kX86pJitOk) {
+      printf("      %s\n", reason);
+      fail(k->name, "the rest of the case does not translate");
+      break;
+    }
+    exit_code = x86p_jit_enter(&rest, cj);
+    g_checks++;
+    if (!host_x87_empty()) {
+      fail(k->name, "the rest of the case left values on the host x87 stack");
+    }
+  }
+  if (g_leaves && exit_code == kX86pJitExitBlockEnd && cj->eip == end) {
+    /* The last instruction's guard left: past it is where the block refused. */
+    left_early = 1;
+    exit_code = ok_exit;
+  }
+#if defined(__x86_64__)
+  g_checks++;
+  if (g_leaves && !left_early) {
+    fail(k->name, "the block was expected to leave early");
+  }
+#endif
+  return exit_code;
+}
+
 static int host_x87_empty(void) {
 #if defined(__x86_64__)
   uint8_t env[28];
@@ -178,6 +249,7 @@ static void run_case(const Case *k, void *code, X86pJitExit ok_exit) {
   memcpy(after_interp, g_guest + DATA_OFF, DATA_BYTES);
   load_case(k);
   exit_code = x86p_jit_enter(&blk, &cj);
+  exit_code = run_the_rest(k, &mem, &cj, code, exit_code, ok_exit, GUEST_BASE + k->code_len);
   g_checks++;
   if (!host_x87_empty()) {
     fail(k->name, "the block left values on the host x87 stack");
@@ -990,6 +1062,11 @@ static void run_table(const Case *cases, size_t count, void *code, X86pJitExit o
   size_t i;
   for (i = 0; i < count; i++) {
     int before = g_failed;
+    size_t n;
+    g_leaves = 0;
+    for (n = 0; n < sizeof kLeavingCases / sizeof kLeavingCases[0]; n++) {
+      g_leaves |= strcmp(cases[i].name, kLeavingCases[n]) == 0;
+    }
     run_case(&cases[i], code, ok_exit);
     printf("%s %s%s\n", g_failed == before ? "PASS" : "FAIL", cases[i].name, g_double_arith ? " (binary64 mode)" : "");
   }
@@ -1007,6 +1084,7 @@ static void run_flag_conditions(void *code) {
   const int before = g_failed;
   unsigned order, cond;
   for (order = 0; order < 5u; order++) {
+    g_leaves = order == 4u;
     for (cond = 0; cond < 16u; cond++) {
       const uint8_t source = order == 4u ? 5u : 1u;
       const uint8_t program[] = {FLD_M32(0),
@@ -1048,6 +1126,208 @@ static void run_flag_conditions(void *code) {
       "%s conditions after FCOMIP%s\n", g_failed == before ? "PASS" : "FAIL", g_double_arith ? " (binary64 mode)" : "");
 }
 
+/* A fixed sequence, so a failure is the same one every run. */
+static uint32_t g_random = 0x2C9277B5u;
+static uint32_t next_random(uint32_t below) {
+  g_random ^= g_random << 13;
+  g_random ^= g_random >> 17;
+  g_random ^= g_random << 5;
+  return g_random % below;
+}
+
+/*
+ * Random programs of the inline forms, with integer and SSE moves between
+ * them, from a random TOP, occupancy and control word, over operands that
+ * include zeroes of both signs, a NaN, an infinity and a denormal, and now and
+ * then an address that faults. What the translator proves about the stack
+ * (jit_x64_x87_mirror.h) is the interplay of all the forms before, which no
+ * table of single edges covers. The program runs to its end through as many
+ * blocks as its guards make of it.
+ */
+#define RANDOM_PROGRAMS 60000u
+static void run_random(void *code) {
+  static const uint32_t kValues[] = {
+      F32_ONE, F32_THREE, F32_ZERO, F32_NEG_ZERO, F32_QNAN, 0x7F800000u, 1u, 0xC2280000u};
+  /* All masked: under a word that unmasks an exception the host itself traps,
+     in either engine, once these values have raised it. */
+  static const uint16_t kControls[] = {0x037Fu, 0x037Fu, 0x037Fu, 0x027Fu, 0x0C7Fu, 0x007Fu, 0x033Fu, 0x0F7Fu};
+  /* Each form's bytes; `i` marks a second byte that takes a register number,
+     `m` a displacement in the operands. */
+  static const struct {
+    uint8_t len;
+    uint8_t bytes[4];
+    char arg;
+  } kForms[] = {
+      {3, {0xD9, 0x43}, 'm'},
+      {3, {0xD9, 0x43}, 'm'},
+      {3, {0xDD, 0x43}, 'm'},
+      {3, {0xDB, 0x43}, 'm'},
+      {2, {0xD9, 0xC0}, 'i'},
+      {2, {0xD9, 0xC8}, 'i'},
+      {2, {0xD9, 0xE8}, 0},
+      {2, {0xD9, 0xEE}, 0},
+      {2, {0xD9, 0xE0}, 0},
+      {2, {0xD9, 0xE1}, 0},
+      {2, {0xD9, 0xFA}, 0},
+      {3, {0xD8, 0x43}, 'm'},
+      {3, {0xD8, 0x4B}, 'm'},
+      {3, {0xD8, 0x73}, 'm'},
+      {3, {0xD8, 0x7B}, 'm'},
+      {3, {0xDC, 0x4B}, 'm'},
+      {2, {0xD8, 0xC0}, 'i'},
+      {2, {0xD8, 0xF0}, 'i'},
+      {2, {0xDC, 0xE8}, 'i'},
+      {2, {0xDE, 0xC0}, 'i'},
+      {2, {0xDE, 0xC8}, 'i'},
+      {2, {0xDE, 0xF8}, 'i'},
+      {2, {0xDD, 0xD0}, 'i'},
+      {2, {0xDD, 0xD8}, 'i'},
+      {2, {0xDD, 0xD8}, 0},
+      {3, {0xD9, 0x53}, 'm'},
+      {3, {0xD9, 0x5B}, 'm'},
+      {3, {0xD9, 0x5B}, 'm'},
+      {3, {0xDD, 0x5B}, 'm'},
+      {3, {0xDB, 0x5B}, 'm'},
+      {2, {0xDB, 0xE8}, 'i'},
+      {2, {0xDF, 0xF0}, 'i'},
+      {2, {0xD8, 0xD0}, 'i'},
+      {2, {0xDE, 0xD9}, 0},
+      {3, {0xD8, 0x5B}, 'm'},
+      {2, {0xDF, 0xE0}, 0},
+      {3, {0xD9, 0x6B, 28}, 0},
+      {1, {0x40}, 0},
+      {3, {0x89, 0x43}, 'm'},
+      {3, {0x8B, 0x4B}, 'm'},
+      {4, {0xF3, 0x0F, 0x10, 0x03}, 0},
+      {4, {0xF3, 0x0F, 0x11, 0x03}, 0},
+      {2, {0xD9, 0xFE}, 0},
+      {2, {0x0F, 0x77}, 0},
+      {2, {0x0F, 0x77}, 0},
+      {2, {0xD9, 0x06}, 0},
+      {2, {0xD9, 0x1E}, 0},
+      {2, {0x8B, 0x06}, 0},
+  };
+  const int before = g_failed;
+  unsigned n;
+  unsigned blocks = 0u;
+  for (n = 0; n < RANDOM_PROGRAMS && g_failed == before; n++) {
+    X86pMem mem = jit_x64_harness_mem(g_guest);
+    X86pCpu start;
+    X86pCpu ci;
+    X86pCpu cj;
+    Case k;
+    char name[192];
+    uint8_t after_interp[DATA_BYTES];
+    X86pStepStatus interp = kX86pStepOk;
+    X86pJitExit exit_code = kX86pJitExitBlockEnd;
+    uint32_t end;
+    unsigned i;
+    unsigned at = 0u;
+    memset(&k, 0, sizeof k);
+    k.insns = 1u + next_random(18u);
+    for (i = 0; i < k.insns; i++) {
+      /* The last few forms fault or change what the registers are. */
+      const unsigned form = next_random((uint32_t)(sizeof kForms / sizeof kForms[0]) - (next_random(8u) ? 6u : 0u));
+      memcpy(k.code + at, kForms[form].bytes, kForms[form].len);
+      if (kForms[form].arg == 'm') {
+        k.code[at + 2u] = (uint8_t)(4u * next_random(6u));
+      } else if (kForms[form].arg == 'i') {
+        k.code[at + 1u] = (uint8_t)(kForms[form].bytes[1] + next_random(next_random(4u) ? 3u : 8u));
+      }
+      at += kForms[form].len;
+      if (at > sizeof k.code - 4u) {
+        k.insns = i + 1u;
+        break;
+      }
+    }
+    k.code_len = at;
+    end = GUEST_BASE + at;
+    for (i = 0; i < 8u; i++) {
+      k.data[i] = kValues[next_random((uint32_t)(sizeof kValues / sizeof kValues[0]))];
+    }
+    /* What the FLDCW loads, which no store reaches. */
+    k.data[7] = kControls[next_random(8u)];
+    snprintf(name, sizeof name, "random program %u", n);
+    k.name = name;
+
+    seed(&start);
+    x86p_x87_set_double_arith(&start.x87, g_double_arith);
+    start.x87.control = kControls[next_random(8u)];
+    start.x87.top = (uint8_t)next_random(8u);
+    {
+      const unsigned held = next_random(9u);
+      const unsigned scattered = next_random(4u) == 0u;
+      for (i = 0; i < X86P_X87_REGS; i++) {
+        const unsigned p = (start.x87.top + i) & 7u;
+        if (scattered ? next_random(2u) : i < held) {
+          start.x87.tag[p] = kX86pX87TagValid;
+          start.x87.reg[p] = x86p_x87_reg_from_long_double((long double)next_random(5u) - 1.0L);
+        }
+      }
+    }
+    ci = start;
+    cj = start;
+    load_case(&k);
+    while (interp == kX86pStepOk && ci.eip != end) {
+      interp = x86p_step(&ci, &mem, NULL);
+    }
+    memcpy(after_interp, g_guest + DATA_OFF, DATA_BYTES);
+    load_case(&k);
+    for (i = 0; i <= k.insns && exit_code == kX86pJitExitBlockEnd && cj.eip != end; i++) {
+      X86pJitBlock blk;
+      char reason[192];
+      if (jit_x64_harness_translate(&mem, cj.eip, code, 65536, &blk, reason, sizeof reason) != kX86pJitOk) {
+        printf("      %s\n", reason);
+        fail(name, "does not translate");
+        break;
+      }
+      exit_code = x86p_jit_enter(&blk, &cj);
+      blocks++;
+      if (!host_x87_empty()) {
+        fail(name, "values were left on the host x87 stack");
+      }
+      if (x86p_jit_host_state() != blk.host_state) {
+        fail(name, "the host x87 control word was left changed");
+        (void)x86p_jit_host_state_set(blk.host_state);
+      }
+    }
+    if ((interp == kX86pStepMemoryFault) != (exit_code == kX86pJitExitMemoryFault)) {
+      fail(name, "one engine faulted and the other did not");
+    }
+    if (ci.eip != cj.eip || memcmp(ci.reg, cj.reg, sizeof ci.reg) != 0 || memcmp(ci.xmm, cj.xmm, sizeof ci.xmm) != 0) {
+      fail(name, "EIP or a general or XMM register differs");
+    }
+    if (x86p_eflags(&ci.flags) != x86p_eflags(&cj.flags)) {
+      fail(name, "EFLAGS differ");
+    }
+    same_x87(&k, &ci, &cj);
+    if (memcmp(after_interp, g_guest + DATA_OFF, DATA_BYTES) != 0) {
+      fail(name, "data page differs");
+    }
+    g_checks++;
+    if (g_failed != before) {
+      printf("      TOP %u, control %04X, tags", start.x87.top, start.x87.control);
+      for (i = 0; i < X86P_X87_REGS; i++) {
+        printf(" %u", start.x87.tag[i]);
+      }
+      printf("\n      code");
+      for (i = 0; i < k.code_len; i++) {
+        printf(" %02X", k.code[i]);
+      }
+      printf("\n      data");
+      for (i = 0; i < 8u; i++) {
+        printf(" %08X", k.data[i]);
+      }
+      printf("\n");
+    }
+  }
+  printf("%s %u random programs in %u blocks%s\n",
+         g_failed == before ? "PASS" : "FAIL",
+         n,
+         blocks,
+         g_double_arith ? " (binary64 mode)" : "");
+}
+
 int main(void) {
   void *code;
   if (!x86p_jit_available()) {
@@ -1075,6 +1355,7 @@ int main(void) {
     run_table(kInlineEdgeCases, sizeof kInlineEdgeCases / sizeof kInlineEdgeCases[0], code, kX86pJitExitUnsupported);
     run_table(kBranchCases, sizeof kBranchCases / sizeof kBranchCases[0], code, kX86pJitExitBlockEnd);
     run_flag_conditions(code);
+    run_random(code);
   }
   jit_x64_harness_code_free(code, 65536);
   printf("\n%d check(s), %d failure(s) over %zu x87 edge case(s)\n",

@@ -1464,7 +1464,8 @@ static void test_jit_matches_interpreter_on_generated_programs(void) {
     interp_st = run_interp(&ci, &mem, blk.insns);
     memcpy(g_after_interp, g_guest, GUEST_SIZE);
     memcpy(g_guest, g_before, GUEST_SIZE);
-    jit_exit = x86p_jit_enter(&blk, &cj);
+    jit_exit = jit_x64_harness_finish(
+        &mem, GUEST_BASE, &blk, &ci, interp_st != kX86pStepOk, &cj, code, 65536, x86p_jit_enter(&blk, &cj));
 
     /*
      * SELF-MODIFYING CODE IS NOT A DIVERGENCE, AND THIS INSTRUMENT CANNOT JUDGE
@@ -1727,7 +1728,8 @@ static void test_jit_matches_interpreter_one_instruction_at_a_time(void) {
     interp_st = run_interp(&ci, &mem, want);
     memcpy(g_after_interp, g_guest, GUEST_SIZE);
     memcpy(g_guest, g_before, GUEST_SIZE);
-    jit_exit = x86p_jit_enter(&blk, &cj);
+    jit_exit = jit_x64_harness_finish(
+        &mem, GUEST_BASE, &blk, &ci, interp_st != kX86pStepOk, &cj, code, 65536, x86p_jit_enter(&blk, &cj));
     /* A store into the program itself is dropped and counted, as in the block differential. */
     {
       const size_t covered = (size_t)len + 3u > blk.guest_len ? (size_t)len + 3u : (size_t)blk.guest_len;

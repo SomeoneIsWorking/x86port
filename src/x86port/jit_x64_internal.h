@@ -136,8 +136,8 @@
 #define ADDR_TMP kX64Rdi  /* index/offset scratch during address forming */
 #define CARRY_REG kX64Rcx /* the pending carry-in bit, until it is safe to store */
 
-/* The x87 TOP and occupancy cache across a block's x87 forms
-   (jit_x64_x87_inline.h). Callee-saved, so helper calls keep them, and saved
+/* The guest x87 TOP and occupancy as the block's first x87 form read them
+   (jit_x64_x87_mirror.h). Callee-saved, so helper calls keep them, and saved
    by the block's frame (jit_x64_abi.h). */
 #define X87_TOP_REG kX64R14
 #define X87_FULL_REG kX64R15
@@ -158,6 +158,20 @@ typedef struct MemPlan {
   uint32_t size;
   uint32_t guard_above; /* X86pMem.guard_above */
 } MemPlan;
+
+/* The translator's record of the guest x87 stack (jit_x64_x87_mirror.h). A
+   register is named relative to the BASE, the TOP that R14 holds. */
+typedef struct X87Track {
+  int live;           /* whether R14 and R15 are current; the rest is zero when not */
+  unsigned depth;     /* how many guest registers the host x87 stack mirrors */
+  unsigned dirty;     /* bit k: host ST(k) holds a value the register file does not */
+  unsigned top;       /* TOP relative to the base */
+  unsigned known;     /* bit r: register r's occupancy is proven, */
+  unsigned full;      /* and is this */
+  unsigned mem_top;   /* what memory holds: TOP relative to the base, */
+  unsigned mem_known; /* the registers whose stored tag is proven, */
+  unsigned mem_full;  /* and those tags */
+} X87Track;
 
 /*
  * Per-block emission state. The fault sites are collected rather than bound as
@@ -186,34 +200,23 @@ typedef struct BlockCtx {
      PROBE) when they miss their slot. */
   X86pEmitSite chain_probes[4];
   unsigned nchain_probes;
-  /* How many guest x87 registers the host x87 stack mirrors here; see
-     jit_x64_x87_inline.h. */
-  unsigned x87_depth;
-  /* Calls into the block's mirror loader, each with the depth it loads; the
-     loader is emitted once, after the exits, when there is any. */
-  X86pEmitSite x87_loads[MAX_INSNS * 2];
-  unsigned nx87_loads;
-  /* Bit k: host ST(k) holds a value the register file does not have yet. */
-  unsigned x87_dirty;
-  /* Whether R14 and R15 hold TOP and the occupancy (THE CACHE), whether the
-     previous instruction was an x87 form, and whether its inline form ran;
-     and the calls into the block's routine that reads them back. */
-  int x87_regs_live;
+  /* The guest x87 stack between the inline forms (jit_x64_x87_mirror.h);
+     whether the previous instruction was an x87 form, and whether its inline
+     form ran; whether a guard proved the op census unarmed. */
+  X87Track x87;
   int x87_open;
   int x87_kept;
-  X86pEmitSite x87_syncs[MAX_INSNS * 2];
-  unsigned nx87_syncs;
-  /* Whether the mirror was ever non-empty, so a fault or slow path may find
-     values on the host stack to store. */
-  int x87_used;
-  /* Calls into the block's two write-back routines, emitted with the loader:
-     one stores and pops host ST(0), the other every value the host holds. */
-  X86pEmitSite x87_store_pops[MAX_INSNS * 4];
-  unsigned nx87_store_pops;
-  X86pEmitSite x87_spills[MAX_INSNS + 1];
-  unsigned nx87_spills;
-  X86pEmitSite x87_write_backs[MAX_INSNS * 2 + 1];
-  unsigned nx87_write_backs;
+  int x87_census_off;
+  /* Calls into the block's mirror loader and settle routine, and jumps to its
+     leave routine: each is emitted once, after the exits, when it is used. */
+  X86pEmitSite x87_loads[MAX_INSNS * 2];
+  unsigned nx87_loads;
+  X86pEmitSite x87_settles[MAX_INSNS * 5];
+  unsigned nx87_settles;
+  X86pEmitSite x87_leaves[MAX_INSNS];
+  unsigned nx87_leaves;
+  /* The guest address after the instruction being emitted. */
+  uint32_t next_eip;
   /* The guest register cache (jit_x64_gpr.h): the cache slot + 1 each guest
      general register was given, or 0; how many slots are given out; the registers
      whose host copy equals memory; and the emitter's calls + bound sites when
@@ -258,6 +261,7 @@ typedef struct BlockCtx {
      trampolines will take. */
   X86pEmitSite faults[MAX_INSNS * 2];
   uint32_t fault_eips[MAX_INSNS * 2];
+  uint32_t fault_x87[MAX_INSNS * 2]; /* x87_track_word at the site */
   unsigned nfaults;
   size_t fault_tail_bytes;
   X86pEmitSite divide_faults[MAX_INSNS];

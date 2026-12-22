@@ -5,6 +5,7 @@
  */
 #include "jit_x64_gpr.h"
 #include "jit_x64_internal.h"
+#include "jit_x64_x87_mirror.h"
 
 #include "cond.h"
 
@@ -233,9 +234,11 @@ X86pHostMem emit_host_operand(BlockCtx *c) {
 
 void note_fault(BlockCtx *c, X86pEmitSite site, uint32_t eip) {
   if (c->nfaults < sizeof c->faults / sizeof c->faults[0]) {
-    if (c->nfaults == 0u || c->fault_eips[c->nfaults - 1u] != eip) {
-      c->fault_tail_bytes += FAULT_TRAMPOLINE_BYTES;
+    const uint32_t x87 = x87_track_word(c);
+    if (c->nfaults == 0u || c->fault_eips[c->nfaults - 1u] != eip || c->fault_x87[c->nfaults - 1u] != x87) {
+      c->fault_tail_bytes += FAULT_TRAMPOLINE_BYTES + (x87 ? X87_SETTLE_BYTES : 0u);
     }
+    c->fault_x87[c->nfaults] = x87;
     c->fault_eips[c->nfaults] = eip;
     c->faults[c->nfaults++] = site;
     return;

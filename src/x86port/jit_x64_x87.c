@@ -143,7 +143,9 @@ static void x87_lea_scratch(X86pEmit *e, X86pHostReg destination) {
 void emit_x87_constant(BlockCtx *c, const X86pInsn *insn) {
   X87Inline fast;
   x87_inline_constant(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   x87_lea_self(c->e);
   x86p_emit_mov_r32_imm32(c->e, X86P_JIT_HOST_ARG1, insn->x87);
   x87_call(c->e, (const void *)&x86p_x87_push_constant);
@@ -155,11 +157,9 @@ void emit_x87_constant(BlockCtx *c, const X86pInsn *insn) {
 static void x87_inline_status_word(BlockCtx *c) {
   X86pEmit *e = c->e;
   const int32_t status = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, status));
-  const int32_t top = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, top));
   x86p_emit_load16_zx(e, kX64Rcx, CPU_REG, status);
   x86p_emit_alu_r32_imm32(e, kX64And, kX64Rcx, ~(7u << X86P_X87_TOP_SHIFT) & 0xFFFFu);
-  x86p_emit_load8_zx(e, kX64Rax, CPU_REG, top);
-  x86p_emit_alu_r32_imm32(e, kX64And, kX64Rax, 7u);
+  x87_load_top(c);
   x86p_emit_shift_r32_imm8(e, kX64Shl, kX64Rax, (uint8_t)X86P_X87_TOP_SHIFT);
   x86p_emit_alu_r32_r32(e, kX64Or, kX64Rcx, kX64Rax);
 }
@@ -222,7 +222,9 @@ void emit_x87_load(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
     const int w = o->size; /* 4 or 8 -- can_emit gate */
     emit_mem_prepare_w(c, o, insn_eip, w);
     x87_inline_load(c, insn, &fast);
-    x87_inline_begin_slow(c, &fast);
+    if (!x87_inline_begin_slow(c, &fast)) {
+      return;
+    }
     x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
     if (insn->x87 == kX86pX87InsnLoadInt) {
       x86p_emit_x87_m(e, w == 4 ? 0xDB : 0xDF, w == 8 ? 5 : 0, HOSTPTR_REG, 0);
@@ -240,7 +242,9 @@ void emit_x87_load(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
 
   /* FLD ST(i): x86p_x87_get(&cpu->x87, i, &slot); push only when it succeeded. */
   x87_inline_load(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
   x87_lea_self(e);
   x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG1, (uint32_t)o->reg);
@@ -287,7 +291,9 @@ void emit_x87_arith(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
        a register INDEX, so no 80-bit value crosses the emitted boundary. */
     const uint32_t source = (uint32_t)(two_op ? insn->operand[1].reg : o0->reg);
     x87_inline_arith(c, insn, &fast);
-    x87_inline_begin_slow(c, &fast);
+    if (!x87_inline_begin_slow(c, &fast)) {
+      return;
+    }
     x87_lea_self(e);
     x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG1, operation_destination_reverse);
     x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG2, source | ((uint32_t)insn->x87_pops << 8));
@@ -298,7 +304,9 @@ void emit_x87_arith(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
 
   emit_mem_prepare_w(c, o0, insn_eip, o0->size);
   x87_inline_arith(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
   x87_widen_mem_to_scratch(e, o0->size, insn->x87_mem_int);
   x87_lea_self(e);
@@ -330,7 +338,9 @@ void emit_x87_compare_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) 
 
   emit_mem_prepare_w(c, o0, insn_eip, o0->size);
   x87_inline_compare_mem(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
   x87_widen_mem_to_scratch(e, o0->size, insn->x87_mem_int);
   x87_lea_self(e);
@@ -358,7 +368,9 @@ void emit_x87_store_reg(BlockCtx *c, const X86pInsn *insn) {
   int i;
 
   x87_inline_store_reg(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
   x87_lea_self(e);
   x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG1, 0u);
@@ -403,7 +415,9 @@ void emit_x87_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   int i;
 
   x87_inline_store_mem(c, insn, insn_eip, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   x86p_emit_alu_r64_imm8(e, kX64Sub, kX64Rsp, 16);
   x87_lea_self(e);
   x86p_emit_mov_r32_imm32(e, X86P_JIT_HOST_ARG1, 0u);
@@ -564,7 +578,9 @@ void emit_x87_fn(BlockCtx *c, const X86pInsn *insn) {
 static void emit_x87_fn_inline(BlockCtx *c, const X86pInsn *insn) {
   X87Inline fast;
   x87_inline_fn(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   emit_x87_fn(c, insn);
   x87_inline_end(c, &fast);
 }
@@ -574,7 +590,9 @@ static void emit_x87_fn_inline(BlockCtx *c, const X86pInsn *insn) {
 static void emit_x87_register_inline(BlockCtx *c, const X86pInsn *insn) {
   X87Inline fast;
   x87_inline_register(c, insn, &fast);
-  x87_inline_begin_slow(c, &fast);
+  if (!x87_inline_begin_slow(c, &fast)) {
+    return;
+  }
   if (x87_compare_flags_is_emittable(insn)) {
     emit_x87_compare_flags(c, insn);
   } else {
@@ -614,8 +632,8 @@ void emit_x87(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   } else if (x87_fn_is_emittable(insn) && insn->x87_fn == kX86pX87FnSqrt) {
     emit_x87_fn_inline(c, insn);
   } else if (x87_control_is_emittable(insn)) {
-    /* FLDCW/FNSTCW move a word and call nothing. A new guest control word
-       sends the inline forms after it to their slow paths by itself. */
+    /* FLDCW/FNSTCW move a word and call nothing. The inline forms
+       after it compare the new guest control word themselves. */
     emit_x87_control(c, insn, insn_eip);
     c->x87_kept = 1;
   } else {

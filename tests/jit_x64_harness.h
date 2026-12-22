@@ -42,4 +42,23 @@ X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
                                         char *reason,
                                         unsigned reason_len);
 
+/*
+ * `exit`, what the block `first` translated at `start` returned with, or what
+ * the rest of it does. A guard on the x87 stack that fails runs its
+ * instruction's helper and leaves the block at the next one
+ * (jit_x64_x87_mirror.h), so a comparison with `oracle`, which ran the whole
+ * block, first runs what is left of it, translated into the active region. A
+ * block that ran to its end is recognised by its state, unless the oracle
+ * stopped at an instruction the block has yet to reach (`oracle_stopped`).
+ */
+X86pJitExit jit_x64_harness_finish(const X86pMem *mem,
+                                   uint32_t start,
+                                   const X86pJitBlock *first,
+                                   const X86pCpu *oracle,
+                                   int oracle_stopped,
+                                   X86pCpu *cpu,
+                                   void *code,
+                                   size_t code_cap,
+                                   X86pJitExit exit);
+
 #endif /* X86PORT_TESTS_JIT_X64_HARNESS_H */

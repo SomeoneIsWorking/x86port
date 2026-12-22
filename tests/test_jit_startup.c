@@ -51,6 +51,15 @@ static void check_case(const uint8_t *program, size_t length, X86pCpu initial, i
 #endif
   __asm__ volatile("" : "+r"(sentinel));
   X86pJitExit exit = x86p_jit_enter(&block, &jit);
+  /* An x87 stack fault leaves the block after its instruction
+     (jit_x64_x87_mirror.h); the rest of the program is a block of its own. */
+  while (exit == kX86pJitExitBlockEnd && jit.eip != oracle.eip && jit.eip > initial.eip &&
+         jit.eip < initial.eip + length + 2u && jc_code_begin_write(&code) == kJcCodeOk &&
+         x86p_jit_translate(&mem, jit.eip, code.write, code.size, &block, reason, sizeof reason) == kX86pJitOk &&
+         jc_code_publish(&code, block.host_bytes) == kJcCodeOk) {
+    block.entry = code.exec;
+    exit = x86p_jit_enter(&block, &jit);
+  }
   __asm__ volatile("" : "+r"(sentinel));
   if (sentinel != UINT64_C(0x123456789ABCDEF0) || exit != (fault ? kX86pJitExitMemoryFault : kX86pJitExitBlockEnd) ||
       step != (fault ? kX86pStepMemoryFault : kX86pStepOk) || x86p_cpu_diff(&oracle, &jit, NULL, NULL) ||

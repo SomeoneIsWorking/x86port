@@ -117,6 +117,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$")
     src/x86port/jit_x64_simd.c
     src/x86port/jit_x64_x87_register.c
     src/x86port/jit_x64_x87.c
+    src/x86port/jit_x64_x87_mirror.c
     src/x86port/jit_x64_x87_inline.c)
 endif()
 

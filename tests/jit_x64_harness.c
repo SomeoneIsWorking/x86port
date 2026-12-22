@@ -3,6 +3,8 @@
  */
 #include "jit_x64_harness.h"
 
+#include "cpu_compare.h"
+
 #include "code_memory.h"
 
 #include <stdio.h>
@@ -142,13 +144,14 @@ void jit_x64_harness_code_free(void *code, size_t n) {
   g_code_published = 0;
 }
 
-X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
-                                        uint32_t eip,
-                                        void *code,
-                                        size_t code_cap,
-                                        X86pJitBlock *block,
-                                        char *reason,
-                                        unsigned reason_len) {
+static X86pJitStatus translate_bounded(const X86pMem *mem,
+                                       uint32_t eip,
+                                       void *code,
+                                       size_t code_cap,
+                                       const X86pJitTranslateEnv *env,
+                                       X86pJitBlock *block,
+                                       char *reason,
+                                       unsigned reason_len) {
   X86pJitStatus status;
   if (code != g_code_region.write) {
     snprintf(reason, reason_len, "code pointer is not the active writable region");
@@ -159,7 +162,7 @@ X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
     return kX86pJitOutOfSpace;
   }
   g_code_published = 0;
-  status = x86p_jit_translate(mem, eip, code, code_cap, block, reason, reason_len);
+  status = x86p_jit_translate_bounded(mem, eip, code, code_cap, env, block, reason, reason_len);
   if (status != kX86pJitOk) {
     return status;
   }
@@ -170,4 +173,47 @@ X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
   block->entry = g_code_region.exec;
   g_code_published = 1;
   return status;
+}
+
+X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
+                                        uint32_t eip,
+                                        void *code,
+                                        size_t code_cap,
+                                        X86pJitBlock *block,
+                                        char *reason,
+                                        unsigned reason_len) {
+  return translate_bounded(mem, eip, code, code_cap, NULL, block, reason, reason_len);
+}
+
+static int at_end(uint32_t pc, void *user) {
+  return pc == *(const uint32_t *)user;
+}
+
+X86pJitExit jit_x64_harness_finish(const X86pMem *mem,
+                                   uint32_t start,
+                                   const X86pJitBlock *first,
+                                   const X86pCpu *oracle,
+                                   int oracle_stopped,
+                                   X86pCpu *cpu,
+                                   void *code,
+                                   size_t code_cap,
+                                   X86pJitExit exit) {
+  uint32_t end = start + first->guest_len;
+  X86pJitTranslateEnv env;
+  uint32_t left = first->insns;
+  memset(&env, 0, sizeof env);
+  env.boundary = at_end;
+  env.boundary_user = &end;
+  while (exit == kX86pJitExitBlockEnd && cpu->eip > start && cpu->eip < end && left-- &&
+         (oracle_stopped || x86p_cpu_diff(oracle, cpu, NULL, NULL) != 0u)) {
+    X86pJitBlock rest;
+    char reason[192];
+    if (translate_bounded(mem, cpu->eip, code, code_cap, &env, &rest, reason, sizeof reason) != kX86pJitOk) {
+      printf("    the rest of the block at %08X does not translate: %s\n", cpu->eip, reason);
+      return exit;
+    }
+    exit = x86p_jit_enter(&rest, cpu);
+  }
+  /* Left at the last instruction: past it is where the block refused one. */
+  return exit == kX86pJitExitBlockEnd && first->stopper && cpu->eip == end ? kX86pJitExitUnsupported : exit;
 }
