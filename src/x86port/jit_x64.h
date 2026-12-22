@@ -131,11 +131,12 @@ const char *x86p_jit_status_name(X86pJitStatus s);
 #define X86P_JIT_EPILOGUE_BYTES 640u
 /* The frame the block opens before its first instruction: at most eight
    pushes, the stack adjustment and the CPU pointer move -- 19 bytes on Win64;
-   on ARM64 two register pairs, the CPU pointer move and the four-instruction
-   load of the mapping's base, 32 bytes. Enforced like the two bounds above. Leaving it out of the minimum let a
-   region with less than this to spare above the other two translate nothing
-   and be refused as unsupported instead of flushed. */
-#define X86P_JIT_PROLOGUE_BYTES 32u
+   on ARM64 two general and four floating register pairs, the CPU pointer move
+   and the four-instruction load of the mapping's base, 48 bytes. Enforced like
+   the two bounds above. Leaving it out of the minimum let a region with less
+   than this to spare above the other two translate nothing and be refused as
+   unsupported instead of flushed. */
+#define X86P_JIT_PROLOGUE_BYTES 64u
 #define X86P_JIT_MIN_BLOCK_BYTES (X86P_JIT_PROLOGUE_BYTES + X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_EPILOGUE_BYTES)
 
 typedef struct X86pJitBlock {
@@ -378,6 +379,12 @@ typedef struct X86pJitLeafSites X86pJitLeafSites;
  *     and calls the leaf `leaf` names for its runtime target
  *     (jit_leaf_sites.h). Used only with `chain` and `leaf`.
  *
+ *   - `x87_double`: the unit is in the binary64 arithmetic mode
+ *     (x87_double_arith.h) as the block is translated. A HINT that such code
+ *     is worth specialising, never a promise: FLDCW and the consumer can
+ *     change the mode between two entries of one block, so a block that uses
+ *     it still proves the mode at run time, each time it is entered.
+ *
  * A backend that does not chain or call leaves ignores those fields; the
  * dispatcher then runs every call the ordinary way.
  */
@@ -388,6 +395,7 @@ typedef struct X86pJitTranslateEnv {
   X86pJitLeafResolveFn leaf;
   void *leaf_user;
   X86pJitLeafSites *leaf_sites;
+  int x87_double;
 } X86pJitTranslateEnv;
 
 /* As x86p_jit_translate, in the environment `env` (which may be NULL: that is

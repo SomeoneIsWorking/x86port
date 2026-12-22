@@ -18,12 +18,10 @@
  *     bit edits.
  *
  * THE REGISTER FILE STAYS EXT80. Nothing is cached in host registers across
- * guest instructions: each form reads its operands from X86pX87, computes in
- * d0/d1, and writes the result back before the instruction ends. That keeps
- * FSAVE/FRSTOR, FLD/FSTP m80, MMX's aliasing of the significand and every
- * helper exactly as they were, and there is nothing to spill at a call, an
- * exit or a fault. What it drops is the call and the C conversions around the
- * operation.
+ * guest instructions here (jit_arm64_x87_cache.h does that, over runs of them): each form reads its operands from
+ * X86pX87, computes in d0/d1, and writes the result back before the instruction ends. That keeps FSAVE/FRSTOR, FLD/FSTP
+ * m80, MMX's aliasing of the significand and every helper exactly as they were, and there is nothing to spill at a
+ * call, an exit or a fault. What it drops is the call and the C conversions around the operation.
  *
  * EVERY GUARD RUNS BEFORE ANY STATE CHANGES. A form that meets anything
  * outside its ordinary case -- an empty or full stack, a NaN, an infinity, a
@@ -52,8 +50,9 @@
 #define X86P_A64_X87_ROUTINE_BYTES 192u
 
 /* Where a form sends its refusals, and where its fast path rejoins. */
+#define X87_REFUSALS 16u
 typedef struct X87Slow {
-  X86pA64EmitSite refusals[16];
+  X86pA64EmitSite refusals[X87_REFUSALS];
   unsigned refusal_count;
   X86pA64EmitSite done;
   int fast; /* a fast path was emitted and ends in `done` */
@@ -86,6 +85,23 @@ void x87_slow_end(BlockCtx *c, X87Slow *s);
 /* Pop `pops` occupied registers: tag Empty, TOP + 1. The caller has proved
    they are occupied; reads TOP from memory, so any sequence may precede it. */
 void emit_x87_pops(BlockCtx *c, unsigned pops);
+
+/* The pieces jit_arm64_x87_cache.c builds the same forms from. */
+
+/* A guard that failed: its branch joins `s`. */
+void x87_refuse(BlockCtx *c, X87Slow *s, X86pA64EmitSite site);
+/* The arithmetic mode, no census, nearest and not single, with X4 = the unit. */
+void x87_require_double_mode(BlockCtx *c, X87Slow *s);
+/* D1 = the m32/m64 operand in X87_BITS_REG, a zero or a normal. */
+void x87_operand_to_d1(BlockCtx *c, X87Slow *s, int width);
+/* CARRY_REG = D(d) rounded to binary32; `exact` when D(d) is not itself a
+   rounding of the register's value. Clobbers X0, X1 and D0. */
+void x87_double_to_single_bits(BlockCtx *c, X87Slow *s, unsigned d, int exact);
+/* The status word after comparing D(a) with D(b), with X4 = the unit. */
+void x87_compare_status(BlockCtx *c, unsigned a, unsigned b);
+/* D0 = the ext80 at [X3] rounded to binary64 and W0 = 0, or W0 = 1; X1 keeps
+   its significand. Clobbers X2 and D2. Ends in RET. */
+void x87_emit_narrow_routine(X86pA64Emit *e);
 
 /* The tail routines the block's forms called, if any. */
 void emit_x87_routines(BlockCtx *c);

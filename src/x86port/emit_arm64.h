@@ -267,6 +267,10 @@ typedef enum X86pA64FpOp { kA64FAdd = 0, kA64FSub = 1, kA64FMul = 2, kA64FDiv = 
 void x86p_a64_emit_fop_d(X86pA64Emit *e, X86pA64FpOp op, unsigned dst, unsigned a, unsigned b);
 /* fneg d(dst), d(src) -- flips the sign bit only. */
 void x86p_a64_emit_fneg_d(X86pA64Emit *e, unsigned dst, unsigned src);
+/* fabs d(dst), d(src) -- clears the sign bit only. */
+void x86p_a64_emit_fabs_d(X86pA64Emit *e, unsigned dst, unsigned src);
+/* fsqrt d(dst), d(src) -- rounded per FPCR. */
+void x86p_a64_emit_fsqrt_d(X86pA64Emit *e, unsigned dst, unsigned src);
 /* fcmp d(a), d(b) -- NZCV from an ordered compare: EQ equal, MI less than. */
 void x86p_a64_emit_fcmp_d(X86pA64Emit *e, unsigned a, unsigned b);
 /* fmov d(dst), x(src) / fmov x(dst), d(src) -- the 64 bits, unconverted. */
@@ -282,6 +286,8 @@ void x86p_a64_emit_fmov_w_s(X86pA64Emit *e, X86pA64Reg dst, unsigned src);
 /* fcvt d(dst), s(src) (exact) and fcvt s(dst), d(src) (rounds per FPCR). */
 void x86p_a64_emit_fcvt_d_s(X86pA64Emit *e, unsigned dst, unsigned src);
 void x86p_a64_emit_fcvt_s_d(X86pA64Emit *e, unsigned dst, unsigned src);
+/* scvtf d(dst), w(src) -- the signed 32-bit integer, exactly. */
+void x86p_a64_emit_scvtf_d_w(X86pA64Emit *e, unsigned dst, X86pA64Reg src);
 /* ucvtf d(dst), x(src) -- the unsigned 64-bit integer, rounded per FPCR. */
 void x86p_a64_emit_ucvtf_d_x(X86pA64Emit *e, unsigned dst, X86pA64Reg src);
 
@@ -360,6 +366,9 @@ int x86p_a64_emit_sites_bound(const X86pA64Emit *e);
 void x86p_a64_emit_push_pair(X86pA64Emit *e, X86pA64Reg a, X86pA64Reg b);
 /* ldp x(a), x(b), [sp], #16 -- pop a pair, post-indexed. */
 void x86p_a64_emit_pop_pair(X86pA64Emit *e, X86pA64Reg a, X86pA64Reg b);
+/* The same two for a pair of D registers. */
+void x86p_a64_emit_push_pair_d(X86pA64Emit *e, unsigned a, unsigned b);
+void x86p_a64_emit_pop_pair_d(X86pA64Emit *e, unsigned a, unsigned b);
 /* sub sp, sp, #imm (16-byte aligned) */
 void x86p_a64_emit_sub_sp_imm(X86pA64Emit *e, uint32_t imm);
 /* add sp, sp, #imm */

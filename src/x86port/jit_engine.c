@@ -5,6 +5,7 @@
 #include "jit_chain.h"
 #include "jit_leaf_sites.h"
 #include "jit_storage.h"
+#include "x87_double_arith.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -582,8 +583,13 @@ static int evict_for_room(X86pJitEngine *e, char *reason, unsigned reason_len) {
 /* Translate the block at `eip`, publish it, and record it. Returns the exec
    address, or NULL with `st` saying why. When it returns non-NULL and
    `out_blk` is non-NULL, `*out_blk` describes the block that was translated. */
-static void *translate_at(
-    X86pJitEngine *e, uint32_t eip, X86pJitStatus *st, X86pJitBlock *out_blk, char *reason, unsigned reason_len) {
+static void *translate_at(X86pJitEngine *e,
+                          const X86pCpu *cpu,
+                          uint32_t eip,
+                          X86pJitStatus *st,
+                          X86pJitBlock *out_blk,
+                          char *reason,
+                          unsigned reason_len) {
   X86pJitBlock blk;
   void *exec;
   size_t claimed;
@@ -594,7 +600,14 @@ static void *translate_at(
   }
   claimed = e->links ? x86p_jit_chain_claimed(e->links) : 0u;
   const size_t sites_claimed = x86p_jit_leaf_sites_mark(e->leaf_sites);
-  const X86pJitTranslateEnv env = {e->boundary, e->boundary_user, e->links, e->leaf, e->leaf_user, e->leaf_sites};
+  const X86pJitTranslateEnv env = {e->boundary,
+                                   e->boundary_user,
+                                   e->links,
+                                   e->leaf,
+                                   e->leaf_user,
+                                   e->leaf_sites,
+                                   cpu->x87.double_arith && !cpu->x87.op_census &&
+                                       x86p_x87_double_control_applies(cpu->x87.control)};
   *st = x86p_jit_storage_translate(e->storage, e->mem, eip, &env, &blk, reason, reason_len);
   if (*st != kX86pJitOk) {
     if (e->links) {
@@ -784,7 +797,7 @@ engine_run(X86pJitEngine *e, X86pCpu *cpu, void *run_user, uint64_t max_steps, c
          mid-sentence, which removed the one number the reader needed. */
       char why[512];
       why[0] = '\0';
-      host = translate_at(e, cpu->eip, &st, NULL, why, (unsigned)sizeof why);
+      host = translate_at(e, cpu, cpu->eip, &st, NULL, why, (unsigned)sizeof why);
       if (!host) {
         if (st == kX86pJitOutOfSpace) {
           /* The storage may have JUST learned that this host holds fewer live

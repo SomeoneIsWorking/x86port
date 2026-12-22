@@ -144,6 +144,12 @@ void jit_x64_harness_code_free(void *code, size_t n) {
   g_code_published = 0;
 }
 
+static int g_x87_double;
+
+void jit_x64_harness_set_x87_double(int on) {
+  g_x87_double = on;
+}
+
 static X86pJitStatus translate_bounded(const X86pMem *mem,
                                        uint32_t eip,
                                        void *code,
@@ -182,7 +188,10 @@ X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
                                         X86pJitBlock *block,
                                         char *reason,
                                         unsigned reason_len) {
-  return translate_bounded(mem, eip, code, code_cap, NULL, block, reason, reason_len);
+  X86pJitTranslateEnv env;
+  memset(&env, 0, sizeof env);
+  env.x87_double = g_x87_double;
+  return translate_bounded(mem, eip, code, code_cap, &env, block, reason, reason_len);
 }
 
 static int at_end(uint32_t pc, void *user) {
@@ -202,6 +211,7 @@ X86pJitExit jit_x64_harness_finish(const X86pMem *mem,
   X86pJitTranslateEnv env;
   uint32_t left = first->insns;
   memset(&env, 0, sizeof env);
+  env.x87_double = g_x87_double;
   env.boundary = at_end;
   env.boundary_user = &end;
   while (exit == kX86pJitExitBlockEnd && cpu->eip > start && cpu->eip < end && left-- &&

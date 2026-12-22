@@ -12,13 +12,21 @@
 /* Fixed length whatever `mem_base` is: x86p_jit_chain_entry_offset measures
    it once for every block. */
 void emit_prologue(X86pA64Emit *e, uint64_t mem_base) {
+  unsigned d;
   x86p_a64_emit_push_pair(e, CPU_REG, kA64Lr);
   x86p_a64_emit_push_pair(e, MEM_BASE_REG, kA64X23);
+  for (d = 8; d < 16; d += 2) {
+    x86p_a64_emit_push_pair_d(e, d, d + 1);
+  }
   x86p_a64_emit_mov_x_x(e, CPU_REG, kA64X0);
   x86p_a64_emit_mov_x_imm64_fixed(e, MEM_BASE_REG, mem_base);
 }
 
 void emit_frame_return(X86pA64Emit *e) {
+  unsigned d;
+  for (d = 16; d > 8; d -= 2) {
+    x86p_a64_emit_pop_pair_d(e, d - 2, d - 1);
+  }
   x86p_a64_emit_pop_pair(e, MEM_BASE_REG, kA64X23);
   x86p_a64_emit_pop_pair(e, CPU_REG, kA64Lr);
   x86p_a64_emit_ret(e);

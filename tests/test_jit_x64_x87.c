@@ -136,11 +136,18 @@ static int same_x87(const Case *k, const X86pCpu *a, const X86pCpu *b) {
    whatever the answer was. */
 static int host_x87_empty(void);
 
+#if defined(__aarch64__)
+enum { kAnyCaseLeaves = 1 };
+#else
+enum { kAnyCaseLeaves = 0 };
+#endif
+
 /*
  * The rest of a case whose block left early. A guard on a stack fault or on an
  * armed census runs its instruction's helper and leaves the block at the next
  * one (jit_x64_x87_mirror.h), so only such a case, one of kLeavingCases, may take
- * more than one block.
+ * more than one block. On ARM64 a cached x87 run leaves its block at any value
+ * it does not take (jit_arm64_x87_cache.h), so every case may.
  */
 static X86pJitExit run_the_rest(const Case *k,
                                 const X86pMem *mem,
@@ -156,7 +163,7 @@ static X86pJitExit run_the_rest(const Case *k,
     char reason[192];
     g_checks++;
     left_early = 1;
-    if (!g_leaves) {
+    if (!g_leaves && !kAnyCaseLeaves) {
       fail(k->name, "the block left early");
       break;
     }
@@ -171,7 +178,7 @@ static X86pJitExit run_the_rest(const Case *k,
       fail(k->name, "the rest of the case left values on the host x87 stack");
     }
   }
-  if (g_leaves && exit_code == kX86pJitExitBlockEnd && cj->eip == end) {
+  if ((g_leaves || kAnyCaseLeaves) && exit_code == kX86pJitExitBlockEnd && cj->eip == end) {
     /* The last instruction's guard left: past it is where the block refused. */
     left_early = 1;
     exit_code = ok_exit;
@@ -1353,6 +1360,7 @@ int main(void) {
       printf("binary64 mode: not available on this host, its pass skipped\n");
       break;
     }
+    jit_x64_harness_set_x87_double(g_double_arith);
     run_table(kCases, sizeof kCases / sizeof kCases[0], code, kX86pJitExitUnsupported);
     run_table(kInlineEdgeCases, sizeof kInlineEdgeCases / sizeof kInlineEdgeCases[0], code, kX86pJitExitUnsupported);
     run_table(kBranchCases, sizeof kBranchCases / sizeof kBranchCases[0], code, kX86pJitExitBlockEnd);

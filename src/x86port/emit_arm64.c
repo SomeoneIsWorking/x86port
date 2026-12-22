@@ -618,6 +618,15 @@ void x86p_a64_emit_fcvt_s_d(X86pA64Emit *e, unsigned dst, unsigned src) {
   put32(e, 0x1E624000u | ((src & 31u) << 5) | (dst & 31u));
 }
 
+void x86p_a64_emit_fabs_d(X86pA64Emit *e, unsigned dst, unsigned src) {
+  put32(e, 0x1E60C000u | ((src & 31u) << 5) | (dst & 31u));
+}
+void x86p_a64_emit_fsqrt_d(X86pA64Emit *e, unsigned dst, unsigned src) {
+  put32(e, 0x1E61C000u | ((src & 31u) << 5) | (dst & 31u));
+}
+void x86p_a64_emit_scvtf_d_w(X86pA64Emit *e, unsigned dst, X86pA64Reg src) {
+  put32(e, 0x1E620000u | ((uint32_t)src << 5) | (dst & 31u));
+}
 void x86p_a64_emit_ucvtf_d_x(X86pA64Emit *e, unsigned dst, X86pA64Reg src) {
   put32(e, 0x9E630000u | ((uint32_t)src << 5) | (dst & 31u));
 }
@@ -855,6 +864,13 @@ void x86p_a64_emit_push_pair(X86pA64Emit *e, X86pA64Reg a, X86pA64Reg b) {
   put32(e, 0xA9800000u | (imm7 << 15) | ((uint32_t)b << 10) | (31u << 5) | (uint32_t)a);
 }
 
+void x86p_a64_emit_push_pair_d(X86pA64Emit *e, unsigned a, unsigned b) {
+  /* STP Da, Db, [SP, #-16]! -- the same displacement, in the SIMD&FP class. */
+  put32(e, 0x6D800000u | (((uint32_t)(-2) & 0x7Fu) << 15) | ((b & 31u) << 10) | (31u << 5) | (a & 31u));
+}
+void x86p_a64_emit_pop_pair_d(X86pA64Emit *e, unsigned a, unsigned b) {
+  put32(e, 0x6CC00000u | (2u << 15) | ((b & 31u) << 10) | (31u << 5) | (a & 31u));
+}
 void x86p_a64_emit_pop_pair(X86pA64Emit *e, X86pA64Reg a, X86pA64Reg b) {
   /* LDP Xa, Xb, [SP], #16 -- base 0xA8C00000, imm7 = 16/8 = 2. */
   uint32_t imm7 = 2u & 0x7Fu;

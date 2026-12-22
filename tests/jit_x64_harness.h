@@ -33,6 +33,10 @@ uint8_t *jit_x64_harness_identity_page(size_t *page_size);
 void *jit_x64_harness_code_alloc(size_t n);
 void jit_x64_harness_code_free(void *code, size_t n);
 
+/* What later translations are told of the unit's arithmetic mode
+   (X86pJitTranslateEnv.x87_double); 0 until set. */
+void jit_x64_harness_set_x87_double(int on);
+
 /* Translate at `eip` into the active region and publish it executable. */
 X86pJitStatus jit_x64_harness_translate(const X86pMem *mem,
                                         uint32_t eip,

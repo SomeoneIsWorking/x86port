@@ -91,7 +91,7 @@ void emit_x87_pops(BlockCtx *c, unsigned pops) {
 #if X86P_X87_BINARY128
 
 /* A guard that failed: its branch joins the helper sequence. */
-static void refuse(BlockCtx *c, X87Slow *s, X86pA64EmitSite site) {
+void x87_refuse(BlockCtx *c, X87Slow *s, X86pA64EmitSite site) {
   if (s->refusal_count < sizeof s->refusals / sizeof s->refusals[0]) {
     s->refusals[s->refusal_count++] = site;
     return;
@@ -139,14 +139,16 @@ enum {
  * bounds. A form that cannot have them has no fast path.
  */
 static int routines_reserved(BlockCtx *c) {
-  const size_t need = X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_EPILOGUE_BYTES + X86P_A64_X87_ROUTINE_BYTES;
-  if (c->tail_reserve) {
+  const size_t need =
+      X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_EPILOGUE_BYTES + c->tail_reserve + X86P_A64_X87_ROUTINE_BYTES;
+  if (c->x87_routines_reserved) {
     return 1;
   }
   if (c->e->len + need > c->e->cap) {
     return 0;
   }
-  c->tail_reserve = X86P_A64_X87_ROUTINE_BYTES;
+  c->x87_routines_reserved = 1;
+  c->tail_reserve += X86P_A64_X87_ROUTINE_BYTES;
   return 1;
 }
 
@@ -156,7 +158,7 @@ static void call_narrow(BlockCtx *c, X87Slow *s) {
     return;
   }
   c->x87_narrow_calls[c->x87_narrow_count++] = x86p_a64_emit_bl(c->e);
-  refuse(c, s, x86p_a64_emit_cbnz_w(c->e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbnz_w(c->e, kA64X0));
 }
 
 static void call_widen(BlockCtx *c, X87Slow *s) {
@@ -165,7 +167,7 @@ static void call_widen(BlockCtx *c, X87Slow *s) {
     return;
   }
   c->x87_widen_calls[c->x87_widen_count++] = x86p_a64_emit_bl(c->e);
-  refuse(c, s, x86p_a64_emit_cbnz_w(c->e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbnz_w(c->e, kA64X0));
 }
 
 /*
@@ -240,6 +242,22 @@ static void emit_widen(X86pA64Emit *e, X86pA64EmitSite *refused, unsigned *nrefu
   x86p_a64_emit_ret(e);
 }
 
+static void bind_refusals(X86pA64Emit *e, const X86pA64EmitSite *refused, unsigned nrefused) {
+  unsigned i;
+  for (i = 0; i < nrefused; i++) {
+    x86p_a64_emit_bind(e, refused[i]);
+  }
+  x86p_a64_emit_mov_w_imm32(e, kA64X0, 1u);
+  x86p_a64_emit_ret(e);
+}
+
+void x87_emit_narrow_routine(X86pA64Emit *e) {
+  X86pA64EmitSite refused[8];
+  unsigned nrefused = 0;
+  emit_narrow(e, refused, &nrefused);
+  bind_refusals(e, refused, nrefused);
+}
+
 void emit_x87_routines(BlockCtx *c) {
   X86pA64Emit *e = c->e;
   X86pA64EmitSite refused[8];
@@ -258,11 +276,7 @@ void emit_x87_routines(BlockCtx *c) {
     emit_widen(e, refused, &nrefused);
   }
   if (nrefused) {
-    for (i = 0; i < nrefused; i++) {
-      x86p_a64_emit_bind(e, refused[i]);
-    }
-    x86p_a64_emit_mov_w_imm32(e, kA64X0, 1u);
-    x86p_a64_emit_ret(e);
+    bind_refusals(e, refused, nrefused);
   }
 }
 
@@ -282,12 +296,12 @@ static void locate(BlockCtx *c, unsigned i) {
 
 static void require_occupied(BlockCtx *c, X87Slow *s) {
   x86p_a64_emit_load8_zx(c->e, kA64X0, TAGB, TAG0);
-  refuse(c, s, x86p_a64_emit_tbnz(c->e, kA64X0, 0));
+  x87_refuse(c, s, x86p_a64_emit_tbnz(c->e, kA64X0, 0));
 }
 
 static void require_empty(BlockCtx *c, X87Slow *s) {
   x86p_a64_emit_load8_zx(c->e, kA64X0, TAGB, TAG0);
-  refuse(c, s, x86p_a64_emit_tbz(c->e, kA64X0, 0));
+  x87_refuse(c, s, x86p_a64_emit_tbz(c->e, kA64X0, 0));
 }
 
 static void mark_valid(BlockCtx *c) {
@@ -300,7 +314,7 @@ static void mark_valid(BlockCtx *c) {
 static void require_exact(BlockCtx *c, X87Slow *s) {
   x86p_a64_emit_load64(c->e, kA64X0, SLOT, 0);
   x86p_a64_emit_lsl_x_imm(c->e, kA64X0, kA64X0, kF64FieldBits + 1);
-  refuse(c, s, x86p_a64_emit_cbnz_x(c->e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbnz_x(c->e, kA64X0));
 }
 
 /*
@@ -317,37 +331,37 @@ static void require_canonical(BlockCtx *c, X87Slow *s, X86pA64Reg slot) {
   x86p_a64_emit_load16_zx(e, kA64X1, slot, 8);
   x86p_a64_emit_alu_w_imm(e, kA64And, kA64X1, kExt80ExpMask);
   not_normal = x86p_a64_emit_tbz(e, kA64X0, 63);
-  refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X1));
+  x87_refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X1));
   x86p_a64_emit_alu_w_imm(e, kA64Add, kA64X1, 1u);
-  refuse(c, s, x86p_a64_emit_tbnz(e, kA64X1, 15));
+  x87_refuse(c, s, x86p_a64_emit_tbnz(e, kA64X1, 15));
   ok = x86p_a64_emit_b(e);
   x86p_a64_emit_bind(e, not_normal);
   x86p_a64_emit_alu_x_x(e, kA64Orr, kA64X0, kA64X1);
-  refuse(c, s, x86p_a64_emit_cbnz_x(e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbnz_x(e, kA64X0));
   x86p_a64_emit_bind(e, ok);
 }
 
 /* The consumer's double-arithmetic mode is on, no census counts, rounding is
    to nearest and precision is not single: x86p_ext80_double_arith's terms. */
-static void require_double_mode(BlockCtx *c, X87Slow *s) {
+void x87_require_double_mode(BlockCtx *c, X87Slow *s) {
   X86pA64Emit *e = c->e;
   x86p_a64_emit_load8_zx(e, kA64X0, X87B, DOUBLE_OFF);
-  refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
   x86p_a64_emit_load64(e, kA64X0, X87B, CENSUS_OFF);
-  refuse(c, s, x86p_a64_emit_cbnz_x(e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbnz_x(e, kA64X0));
   /* PC (bits 8-9) and RC (bits 10-11) as one field: 1..3 is RC nearest with
      PC not single. */
   x86p_a64_emit_load16_zx(e, kA64X0, X87B, CONTROL_OFF);
   x86p_a64_emit_ubfx_w(e, kA64X0, kA64X0, 8, 4);
   x86p_a64_emit_alu_w_imm(e, kA64Sub, kA64X0, 1u);
   x86p_a64_emit_cmp_w_imm(e, kA64X0, 2u);
-  refuse(c, s, x86p_a64_emit_bcc(e, kA64CondHi));
+  x87_refuse(c, s, x86p_a64_emit_bcc(e, kA64CondHi));
 }
 
 static void require_nearest(BlockCtx *c, X87Slow *s) {
   x86p_a64_emit_load16_zx(c->e, kA64X0, X87B, CONTROL_OFF);
   x86p_a64_emit_ubfx_w(c->e, kA64X0, kA64X0, 10, 2);
-  refuse(c, s, x86p_a64_emit_cbnz_w(c->e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbnz_w(c->e, kA64X0));
 }
 
 /*
@@ -355,16 +369,16 @@ static void require_nearest(BlockCtx *c, X87Slow *s) {
  * subnormal (the double-arithmetic mode refuses a subnormal operand, and a
  * compare's exactness does not need one).
  */
-static void operand_to_d1(BlockCtx *c, X87Slow *s, int width) {
+void x87_operand_to_d1(BlockCtx *c, X87Slow *s, int width) {
   X86pA64Emit *e = c->e;
   X86pA64EmitSite zero;
   if (width == 4) {
     x86p_a64_emit_lsl_w_w_imm(e, kA64X0, BITS, 1);
     zero = x86p_a64_emit_cbz_w(e, kA64X0);
     x86p_a64_emit_lsr_w_imm(e, kA64X0, 24);
-    refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
+    x87_refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
     x86p_a64_emit_cmp_w_imm(e, kA64X0, kF32ExpMax);
-    refuse(c, s, x86p_a64_emit_bcc(e, kA64CondEq));
+    x87_refuse(c, s, x86p_a64_emit_bcc(e, kA64CondEq));
     x86p_a64_emit_bind(e, zero);
     x86p_a64_emit_fmov_s_w(e, 1, BITS);
     x86p_a64_emit_fcvt_d_s(e, 1, 1);
@@ -373,11 +387,33 @@ static void operand_to_d1(BlockCtx *c, X87Slow *s, int width) {
   x86p_a64_emit_lsl_x_imm(e, kA64X0, BITS, 1);
   zero = x86p_a64_emit_cbz_x(e, kA64X0);
   x86p_a64_emit_lsr_x_imm(e, kA64X0, kA64X0, kF64FieldBits + 1);
-  refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
+  x87_refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
   x86p_a64_emit_cmp_w_imm(e, kA64X0, kF64ExpMax);
-  refuse(c, s, x86p_a64_emit_bcc(e, kA64CondEq));
+  x87_refuse(c, s, x86p_a64_emit_bcc(e, kA64CondEq));
   x86p_a64_emit_bind(e, zero);
   x86p_a64_emit_fmov_d_x(e, 1, BITS);
+}
+
+void x87_double_to_single_bits(BlockCtx *c, X87Slow *s, unsigned d, int exact) {
+  X86pA64Emit *e = c->e;
+  X86pA64EmitSite zero;
+  if (!exact) {
+    x86p_a64_emit_fmov_x_d(e, kA64X0, d);
+    x86p_a64_emit_ubfx_x(e, kA64X0, kA64X0, 0, kF32TieBits);
+    x86p_a64_emit_mov_w_imm32(e, kA64X1, (uint32_t)kF32Tie);
+    x86p_a64_emit_cmp_w_w(e, kA64X0, kA64X1);
+    x87_refuse(c, s, x86p_a64_emit_bcc(e, kA64CondEq));
+  }
+  x86p_a64_emit_fcvt_s_d(e, 0, d);
+  x86p_a64_emit_fmov_w_s(e, CARRY_REG, 0);
+  /* Not below binary32's normal range, where the rounding position moves up
+     and the tie test above no longer covers it. An overflow needs no guard: it
+     rounds to the same infinity from either width. */
+  x86p_a64_emit_lsl_w_w_imm(e, kA64X0, CARRY_REG, 1);
+  zero = x86p_a64_emit_cbz_w(e, kA64X0);
+  x86p_a64_emit_lsr_w_imm(e, kA64X0, 24);
+  x87_refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
+  x86p_a64_emit_bind(e, zero);
 }
 
 /* D0 = ST(i), rounded, SLOT its register; refused when empty. */
@@ -390,12 +426,12 @@ static void narrow_st(BlockCtx *c, X87Slow *s, unsigned i, int exact) {
   call_narrow(c, s);
 }
 
-/* The C0..C3 a compare of D0 with D1 leaves: C0 less, C3 equal, C1 and C2
+/* The C0..C3 a compare of D(a) with D(b) leaves: C0 less, C3 equal, C1 and C2
    clear. The operands are ordered numbers, so FCMP's MI and EQ are exactly
    those two relations. */
-static void compare_status(BlockCtx *c) {
+void x87_compare_status(BlockCtx *c, unsigned a, unsigned b) {
   X86pA64Emit *e = c->e;
-  x86p_a64_emit_fcmp_d(e, 0, 1);
+  x86p_a64_emit_fcmp_d(e, a, b);
   x86p_a64_emit_load16_zx(e, kA64X0, X87B, STATUS_OFF);
   x86p_a64_emit_alu_w_imm(e, kA64And, kA64X0, (uint16_t)~kCompareBits);
   x86p_a64_emit_cset_w(e, kA64CondMi, kA64X1);
@@ -422,9 +458,9 @@ int emit_x87_inline_arith(BlockCtx *c, const X86pInsn *insn, X87Slow *s) {
   }
   s->fast = 1;
   begin(c);
-  require_double_mode(c, s);
+  x87_require_double_mode(c, s);
   if (memory) {
-    operand_to_d1(c, s, o0->size);
+    x87_operand_to_d1(c, s, o0->size);
   } else {
     narrow_st(c, s, src, 0);
     x86p_a64_emit_fmov_d_d(c->e, 1, 0);
@@ -479,24 +515,7 @@ int emit_x87_inline_store(BlockCtx *c, const X86pInsn *insn, X87Slow *s) {
     x86p_a64_emit_fmov_x_d(e, CARRY_REG, 0);
     return 1;
   }
-  {
-    X86pA64EmitSite zero;
-    x86p_a64_emit_fmov_x_d(e, kA64X0, 0);
-    x86p_a64_emit_ubfx_x(e, kA64X0, kA64X0, 0, kF32TieBits);
-    x86p_a64_emit_mov_w_imm32(e, kA64X1, (uint32_t)kF32Tie);
-    x86p_a64_emit_cmp_w_w(e, kA64X0, kA64X1);
-    refuse(c, s, x86p_a64_emit_bcc(e, kA64CondEq));
-    x86p_a64_emit_fcvt_s_d(e, 0, 0);
-    x86p_a64_emit_fmov_w_s(e, CARRY_REG, 0);
-    /* Not below binary32's normal range, where the rounding position moves
-       up and the tie test above no longer covers it. An overflow needs no
-       guard: it rounds to the same infinity from either width. */
-    x86p_a64_emit_lsl_w_w_imm(e, kA64X0, CARRY_REG, 1);
-    zero = x86p_a64_emit_cbz_w(e, kA64X0);
-    x86p_a64_emit_lsr_w_imm(e, kA64X0, 24);
-    refuse(c, s, x86p_a64_emit_cbz_w(e, kA64X0));
-    x86p_a64_emit_bind(e, zero);
-  }
+  x87_double_to_single_bits(c, s, 0, 0);
   return 1;
 }
 
@@ -506,9 +525,9 @@ int emit_x87_inline_compare_mem(BlockCtx *c, const X86pInsn *insn, X87Slow *s) {
   }
   s->fast = 1;
   begin(c);
-  operand_to_d1(c, s, insn->operand[0].size);
+  x87_operand_to_d1(c, s, insn->operand[0].size);
   narrow_st(c, s, 0, 1);
-  compare_status(c);
+  x87_compare_status(c, 0, 1);
   if (insn->x87_pops) {
     emit_x87_pops(c, insn->x87_pops);
   }
@@ -562,7 +581,7 @@ int emit_x87_inline_register(BlockCtx *c, const X86pInsn *insn, X87Slow *s) {
     narrow_st(c, s, index, 1);
     x86p_a64_emit_fmov_d_d(e, 1, 0);
     narrow_st(c, s, 0, 1);
-    compare_status(c);
+    x87_compare_status(c, 0, 1);
     if (insn->x87_pops) {
       emit_x87_pops(c, insn->x87_pops);
     }

@@ -788,6 +788,21 @@ static void emit_fcvt_d_s(X86pA64Emit *e) {
 static void emit_fcvt_s_d(X86pA64Emit *e) {
   x86p_a64_emit_fcvt_s_d(e, 0, 0);
 }
+static void emit_fabs(X86pA64Emit *e) {
+  x86p_a64_emit_fabs_d(e, 9, 8);
+}
+static void emit_fsqrt(X86pA64Emit *e) {
+  x86p_a64_emit_fsqrt_d(e, 9, 8);
+}
+static void emit_scvtf(X86pA64Emit *e) {
+  x86p_a64_emit_scvtf_d_w(e, 9, kA64X6);
+}
+static void emit_push_d(X86pA64Emit *e) {
+  x86p_a64_emit_push_pair_d(e, 8, 9);
+}
+static void emit_pop_d(X86pA64Emit *e) {
+  x86p_a64_emit_pop_pair_d(e, 8, 9);
+}
 static void emit_ucvtf(X86pA64Emit *e) {
   x86p_a64_emit_ucvtf_d_x(e, 0, kA64X1);
 }
@@ -864,6 +879,11 @@ static const AssembledForm kForms[] = {
     {"fmov w0, s0", emit_fmov_w_s, 0x1E260000u},
     {"fcvt d1, s1", emit_fcvt_d_s, 0x1E22C021u},
     {"fcvt s0, d0", emit_fcvt_s_d, 0x1E624000u},
+    {"fabs d9, d8", emit_fabs, 0x1E60C109u},
+    {"fsqrt d9, d8", emit_fsqrt, 0x1E61C109u},
+    {"scvtf d9, w6", emit_scvtf, 0x1E6200C9u},
+    {"stp d8, d9, [sp, #-16]!", emit_push_d, 0x6DBF27E8u},
+    {"ldp d8, d9, [sp], #16", emit_pop_d, 0x6CC127E8u},
     {"ucvtf d0, x1", emit_ucvtf, 0x9E630020u},
     {"ubfx w0, w2, #8, #4", emit_ubfx_w, 0x53082C40u},
     {"ubfx x0, x1, #52, #11", emit_ubfx_x, 0xD374F820u},

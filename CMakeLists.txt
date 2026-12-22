@@ -105,7 +105,8 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     src/x86port/jit_arm64_simd.c
     src/x86port/jit_arm64_x87_register.c
     src/x86port/jit_arm64_x87.c
-    src/x86port/jit_arm64_x87_inline.c)
+    src/x86port/jit_arm64_x87_inline.c
+    src/x86port/jit_arm64_x87_cache.c)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$")
   set(X86P_JIT_BACKEND_SOURCES
     src/x86port/jit_x64.c
@@ -595,6 +596,14 @@ if(NOT EMSCRIPTEN)
   x86p_strict_target(test_jit_x64_x87)
   add_test(NAME test_jit_x64_x87 COMMAND test_jit_x64_x87)
   set_tests_properties(test_jit_x64_x87 PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test_jit_x87_runs tests/test_jit_x87_runs.c tests/jit_x64_harness.c)
+  target_link_libraries(test_jit_x87_runs PRIVATE x86port_runtime x86port_test_oracle)
+  x86p_strict_target(test_jit_x87_runs)
+  # Four parts, so that they run beside each other.
+  foreach(part 0 1 2 3)
+    add_test(NAME test_jit_x87_runs_${part} COMMAND test_jit_x87_runs ${part})
+    set_tests_properties(test_jit_x87_runs_${part} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
   # The same differentials over the CHECKED guest register cache
   # (jit_x64_gpr.h): the executable's own jit_x64_gpr.c, compiled to trap
   # wherever a cached host register disagrees with X86pCpu, takes the place of

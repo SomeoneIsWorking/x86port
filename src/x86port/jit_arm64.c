@@ -32,6 +32,7 @@
 #include "jit_arm64_integer.h"
 #include "jit_arm64_internal.h"
 #include "jit_arm64_x87.h"
+#include "jit_arm64_x87_cache.h"
 #include "jit_arm64_x87_inline.h"
 #include "jit_flag_liveness.h"
 #include "simd.h"
@@ -736,6 +737,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
   ctx.plan.lo = mem->lo;
   ctx.plan.size = mem->size;
   ctx.plan.guard_above = mem->guard_above;
+  ctx.x87_double = env ? env->x87_double : 0;
   ctx.chain = env ? env->chain : NULL;
   /* A leaf returns into the block through a chained exit. */
   if (ctx.chain && env->leaf) {
@@ -769,7 +771,10 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     if (count >= MAX_INSNS) {
       break;
     }
-    if (e.len + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + ctx.tail_reserve > code_cap) {
+    /* An instruction inside a run may add an exit. None is open at the first,
+       which must fit the advertised minimum. */
+    const size_t run_exit = ctx.x87_run.open ? X86P_A64_X87_EXIT_BYTES : 0u;
+    if (e.len + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + ctx.tail_reserve + run_exit > code_cap) {
       break;
     }
 
@@ -813,6 +818,17 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       break;
     }
 
+    if (insn.op == (uint8_t)kX86pInsnX87 && emit_x87_cached(&ctx, &insn, pc, count)) {
+      pc += insn.length;
+      count++;
+      continue;
+    }
+    if (!x87_cache_spans(&ctx, &insn)) {
+      emit_x87_cache_flush(&ctx);
+      insn_start = e.len;
+    }
+    x87_cache_span_begin(&ctx);
+
     if (insn.op == (uint8_t)kX86pInsnCall || insn.op == (uint8_t)kX86pInsnRet || is_indirect_branch(&insn)) {
       uint32_t next = pc + insn.length;
       if (is_indirect_branch(&insn)) {
@@ -853,7 +869,10 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
                                        boundary_user,
                                        count,
                                        MAX_INSNS,
-                                       e.len + X86P_A64_X87_ROUTINE_BYTES,
+                                       /* No x87 form on the way, so only what this run may still add: an
+                                          exit an instruction, and one write-back. */
+                                       e.len + ctx.tail_reserve + X86P_A64_X87_FLUSH_BYTES +
+                                           18u * X86P_A64_X87_EXIT_BYTES,
                                        code_cap,
                                        can_emit,
                                        memory_unobserved};
@@ -947,6 +966,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
         emit_x87_fn(&ctx, &insn);
       } else if (x87_control_is_emittable(&insn)) {
         emit_x87_control(&ctx, &insn, pc);
+        ctx.x87_run.mode_proven = 0;
       } else if (x87_arith_is_emittable(&insn)) {
         emit_x87_arith(&ctx, &insn, pc);
       } else if (x87_compare_mem_is_emittable(&insn)) {
@@ -1037,6 +1057,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       say(reason, reason_len, "internal: %s passed can_emit but has no emitter", insn.mnemonic);
       return kX86pJitOutOfSpace;
     }
+    x87_cache_span_end(&ctx, pc);
 
     pc += insn.length;
     count++;
@@ -1045,6 +1066,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
   if (!within_bound(e.len - insn_start, WORST_CASE_INSN_BYTES, "the instruction ending", pc, reason, reason_len)) {
     return kX86pJitOutOfSpace;
   }
+  emit_x87_cache_flush(&ctx);
   tail_start = e.len;
   if (!terminated) {
     emit_block_end(&ctx, pc, exit);
@@ -1077,6 +1099,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
 
   emit_tail_routines(&ctx);
   emit_x87_routines(&ctx);
+  emit_x87_cache_tail(&ctx);
   if (!within_bound(
           e.len - tail_start, EPILOGUE_BYTES + ctx.tail_reserve, "the tail of the block", eip, reason, reason_len)) {
     return kX86pJitOutOfSpace;

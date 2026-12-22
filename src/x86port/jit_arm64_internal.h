@@ -59,7 +59,7 @@
  * into a block translated against the same mapping, so the value is already
  * right. A guest access then forms its host address with one ADD instead of
  * materialising the 64-bit base with up to four MOVZ/MOVK every time.
- * X23 is saved with it only to keep the frame a pair; nothing uses it.
+ * X23, saved with it, holds an x87 run's entry TOP (jit_arm64_x87_cache.h).
  */
 #define MEM_BASE_REG kA64X22
 
@@ -81,6 +81,44 @@ typedef struct MemPlan {
   uint32_t size;
   uint32_t guard_above; /* X86pMem.guard_above */
 } MemPlan;
+
+/* An open run of cached x87 values (jit_arm64_x87_cache.h). */
+typedef struct X87RunSlot {
+  uint8_t now;    /* occupied, empty, or not read yet */
+  uint8_t entry;  /* the same, as memory still holds it */
+  uint8_t cached; /* D(8 + dreg) holds the value */
+  uint8_t dreg;
+  uint8_t dirty;  /* memory does not hold the value */
+  uint8_t exact;  /* the value is exactly the binary64, not a rounding of it */
+  uint8_t single; /* ... and exactly a binary32 */
+} X87RunSlot;
+
+/* One instruction's refusals: they leave with the run's state as the
+   instruction found it. */
+typedef struct X87RunExit {
+  uint64_t description;
+  uint32_t eip;
+  unsigned first;
+  unsigned count;
+} X87RunExit;
+
+typedef struct X87Run {
+  int open;
+  int reserved;    /* its tail bytes are in `tail_reserve` */
+  int mode_proven; /* this block has checked the arithmetic mode */
+  uint8_t delta;   /* TOP now, less TOP where the run opened */
+  uint8_t dregs;   /* bit r: D(8 + r) is taken */
+  X87RunSlot slot[8];
+  unsigned faults_before;
+  X87RunExit exits[MAX_INSNS];
+  unsigned nexits;
+  X86pA64EmitSite sites[MAX_INSNS * 6];
+  unsigned nsites;
+  X86pA64EmitSite fetch[MAX_INSNS * 2];
+  unsigned nfetch;
+  X86pA64EmitSite store[MAX_INSNS * 2];
+  unsigned nstore;
+} X87Run;
 
 /*
  * Per-block emission state. The fault sites are collected rather than bound
@@ -142,8 +180,12 @@ typedef struct BlockCtx {
   unsigned x87_narrow_count;
   X86pA64EmitSite x87_widen_calls[MAX_INSNS];
   unsigned x87_widen_count;
-  /* Tail bytes reserved beyond X86P_JIT_EPILOGUE_BYTES, for those routines. */
+  int x87_routines_reserved;
+  /* Tail bytes reserved beyond X86P_JIT_EPILOGUE_BYTES, for those routines and
+     for an x87 run's exits and routines. */
   size_t tail_reserve;
+  int x87_double; /* X86pJitTranslateEnv.x87_double */
+  X87Run x87_run;
 } BlockCtx;
 
 /*
