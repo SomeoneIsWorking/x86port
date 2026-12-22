@@ -722,24 +722,11 @@ X86pJitStatus x86p_jit_translate(const X86pMem *mem,
   return x86p_jit_translate_bounded(mem, eip, code, code_cap, NULL, out, reason, reason_len);
 }
 
-/* What the side exits so far take after the block's own exits. */
-static size_t side_tail_bytes(const BlockCtx *c) {
-  return c->nside_exits * side_exit_bytes();
-}
-
-/* Whether `insn` leaves through a side exit (jit_x64_internal.h, SIDE EXITS):
-   there must be room for its own and still for a whole block end. */
-static int is_side_exit(const BlockCtx *c, const X86pInsn *insn, size_t flush_bytes, size_t code_cap) {
-  return c->chain && insn->op == (uint8_t)kX86pInsnJcc && (int32_t)insn->operand[0].imm >= 0 &&
-         c->nside_exits < MAX_SIDE_EXITS &&
-         c->e->len + c->fault_tail_bytes + side_tail_bytes(c) + side_exit_bytes() + WORST_CASE_INSN_BYTES +
-                 EPILOGUE_BYTES + flush_bytes + X87_FLUSH_BYTES <=
-             code_cap;
-}
-
 /* x86p_jit_translate_bounded, with deferred write-back where `allow_lazy`
    and the mapping kind allow it (jit_x64_internal.h). Sets *retry and stops
-   when the fail-safe finds a register left dirty across a call or a join. */
+   when the fail-safe finds a register left dirty across a call or a join.
+   With `loop` off, a block that closes a loop fills it in and stops; on, the
+   block is translated around it. */
 static X86pJitStatus translate(const X86pMem *mem,
                                uint32_t eip,
                                void *code,
@@ -749,6 +736,7 @@ static X86pJitStatus translate(const X86pMem *mem,
                                char *reason,
                                unsigned reason_len,
                                int allow_lazy,
+                               LoopPlan *loop,
                                int *retry) {
   const X86pJitBoundaryFn boundary = env ? env->boundary : NULL;
   void *const boundary_user = env ? env->boundary_user : NULL;
@@ -808,6 +796,9 @@ static X86pJitStatus translate(const X86pMem *mem,
     say(reason, reason_len, "internal: the prologue emitted %zu bytes, past %u", e.len, X86P_JIT_PROLOGUE_BYTES);
     return kX86pJitOutOfSpace;
   }
+  if (loop && loop->on) {
+    emit_loop_head(&ctx, loop);
+  }
   insn_start = e.len;
 
   for (;;) {
@@ -829,9 +820,9 @@ static X86pJitStatus translate(const X86pMem *mem,
     gpr_check(&ctx); /* the checked build's, charged to no instruction */
     insn_start = e.len;
     tail_mark = ctx.fault_tail_bytes;
-    if (e.len + ctx.fault_tail_bytes + side_tail_bytes(&ctx) + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + flush_bytes +
-            (count ? X87_FLUSH_BYTES : 0u) >
-        code_cap) {
+    const size_t reserved =
+        e.len + ctx.fault_tail_bytes + side_tail_bytes(&ctx) + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + flush_bytes;
+    if (reserved + (count ? X87_FLUSH_BYTES : 0u) > code_cap) {
       break;
     }
 
@@ -885,9 +876,15 @@ static X86pJitStatus translate(const X86pMem *mem,
     /* Anything but a deferring instruction is an observation point, and so
        is a mirror flush, which calls. */
     ctx.lazy_insn = ctx.lazy && insn_defers_writes(&ctx, &insn, last_kind, last_w);
-    const int side_exit = is_side_exit(&ctx, &insn, flush_bytes, code_cap);
+    const int loop_back =
+        loop && is_relative_branch(&insn) && is_loop_back(&ctx, &insn, pc, last_kind, last_w, code_cap - reserved);
+    if (loop_back && !loop->on) {
+      gpr_plan_loop(&ctx, loop); /* nothing is claimed yet: exits are, and they come last */
+      return kX86pJitOutOfSpace;
+    }
+    const int side_exit = is_side_exit(&ctx, &insn, code_cap - reserved);
     const int sinks_writes = side_exit && x86p_x64_cond_is_proven(&ctx, insn.cond, last_kind, last_w);
-    if (!(ctx.lazy_insn || sinks_writes) || (!x87_insn_keeps_mirror(&insn) && x87_track_word(&ctx))) {
+    if (!(ctx.lazy_insn || sinks_writes || loop_back) || (!x87_insn_keeps_mirror(&insn) && x87_track_word(&ctx))) {
       gpr_write_back(&ctx);
     }
     x87_cache_before(&ctx, &insn, x87_insn_keeps_mirror(&insn));
@@ -927,7 +924,14 @@ static X86pJitStatus translate(const X86pMem *mem,
         count++;
         continue;
       }
-      if (insn.op == (uint8_t)kX86pInsnJmp) {
+      if (loop_back) {
+        if (insn.op == (uint8_t)kX86pInsnJcc) {
+          x86p_x64_emit_jcc_side(&ctx, insn.cond ^ 1u, next, last_kind, last_w);
+        }
+        emit_loop_back(&ctx);
+        out->loops = 1u;
+        insn_start = e.len; /* paid for by the write-back and the tail kept for a block end */
+      } else if (insn.op == (uint8_t)kX86pInsnJmp) {
         emit_exit(&ctx, target);
       } else if (insn.op != kX86pInsnJcc) {
         emit_loop(&ctx, &insn, target, next);
@@ -1318,9 +1322,16 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
                                          char *reason,
                                          unsigned reason_len) {
   int retry = 0;
-  X86pJitStatus status = translate(mem, eip, code, code_cap, env, out, reason, reason_len, 1, &retry);
+  LoopPlan loop = {0};
+  X86pJitStatus status = translate(mem, eip, code, code_cap, env, out, reason, reason_len, 1, &loop, &retry);
+  if (loop.on) {
+    status = translate(mem, eip, code, code_cap, env, out, reason, reason_len, 1, &loop, &retry);
+    if (status != kX86pJitOk && !retry) { /* no room for the head's loads and an instruction */
+      status = translate(mem, eip, code, code_cap, env, out, reason, reason_len, 1, NULL, &retry);
+    }
+  }
   if (retry) {
-    status = translate(mem, eip, code, code_cap, env, out, reason, reason_len, 0, &retry);
+    status = translate(mem, eip, code, code_cap, env, out, reason, reason_len, 0, NULL, &retry);
     out->write_back_retried = 1u;
   }
   return status;

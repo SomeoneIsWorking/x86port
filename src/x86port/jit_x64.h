@@ -137,7 +137,11 @@ const char *x86p_jit_status_name(X86pJitStatus s);
    than this to spare above the other two translate nothing and be refused as
    unsupported instead of flushed. */
 #define X86P_JIT_PROLOGUE_BYTES 64u
-#define X86P_JIT_MIN_BLOCK_BYTES (X86P_JIT_PROLOGUE_BYTES + X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_EPILOGUE_BYTES)
+/* Storing every register a block kept back: seven dword stores and eight
+   sixteen-byte ones on x64. */
+#define X86P_JIT_WRITE_BACK_BYTES 112u
+#define X86P_JIT_MIN_BLOCK_BYTES                                                                                       \
+  (X86P_JIT_PROLOGUE_BYTES + X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_WRITE_BACK_BYTES + X86P_JIT_EPILOGUE_BYTES)
 
 typedef struct X86pJitBlock {
   void *entry;        /* host address to call; see x86p_jit_enter */
@@ -301,6 +305,9 @@ typedef struct X86pJitBlock {
   /* 1 when deferring hit its fail-safe and the block was translated again
      with every write stored. */
   unsigned write_back_retried;
+  /* 1 when the block goes back to its own start with its registers in place
+     (jit_x64_internal.h, LOOPS). */
+  unsigned loops;
 } X86pJitBlock;
 
 /*

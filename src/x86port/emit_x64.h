@@ -460,6 +460,9 @@ void x86p_emit_call_r64(X86pEmit *e, X86pHostReg target);
 void x86p_emit_dec_m64(X86pEmit *e, X86pHostReg base, int32_t disp);
 void x86p_emit_inc_m64(X86pEmit *e, X86pHostReg base, int32_t disp);
 
+/* cmp dword [base + disp], imm32 */
+void x86p_emit_cmp_m32_imm32(X86pEmit *e, X86pHostReg base, int32_t disp, uint32_t imm);
+
 /* jmp qword [base + disp]: to a host address held in memory. */
 void x86p_emit_jmp_m64(X86pEmit *e, X86pHostReg base, int32_t disp);
 

@@ -756,6 +756,162 @@ static void test_an_edge_guard_folds_displacements(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+/* A buffer with room for one instruction and no more holds a loop's block,
+   which then only does not go round in place. */
+static void test_a_loop_fits_a_minimal_buffer(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  X86pJitChain *chain = x86p_jit_chain_create(16u);
+  CHECK(code != NULL && chain != NULL);
+  if (!code || !chain) {
+    return;
+  }
+  /* DEC ECX ; JNZ -3 */
+  static const uint8_t kProgram[] = {0x49u, 0x75u, 0xFDu};
+  memcpy(g_space + CODE_AT, kProgram, sizeof kProgram);
+  const X86pMem mem = whole_space(16u);
+  unsigned looped = 0, plain = 0;
+#if X86P_JIT_GPR_CHECK
+  const size_t least = X86P_JIT_MIN_BLOCK_BYTES + 640u; /* its comparisons after a write-back */
+#else
+  const size_t least = X86P_JIT_MIN_BLOCK_BYTES;
+#endif
+  for (size_t cap = least; cap < 8192u; cap += 16u) {
+    X86pJitBlock blk;
+    char reason[192] = {0};
+    CHECK(jit_x64_harness_translate_chained(&mem, CODE_AT, code, cap, chain, &blk, reason, sizeof reason) ==
+          kX86pJitOk);
+    CHECK(blk.insns >= 1u);
+    looped += blk.loops;
+    plain += !blk.loops;
+    x86p_jit_chain_reset(chain);
+  }
+  CHECK(looped != 0u && plain != 0u);
+  x86p_jit_chain_destroy(chain);
+  jit_x64_harness_code_free(code, 65536);
+}
+
+/* A block that goes back to its own start (jit_x64_internal.h, LOOPS): random
+   bodies with side exits closed by a JMP or a Jcc, against the interpreter over
+   as many rounds as the run's budget allows. A run whose stop is the loop's own
+   address leaves at the first closing. */
+static void test_loops_match_the_interpreter(void) {
+  void *code = jit_x64_harness_code_alloc(65536);
+  X86pJitChain *chain = x86p_jit_chain_create(16u);
+  CHECK(code != NULL && chain != NULL);
+  if (!code || !chain) {
+    return;
+  }
+  uint64_t s = 0x10095ull;
+  X86pMem mem = whole_space(16u);
+  unsigned loops = 0, through = 0, spent = 0;
+  for (unsigned round = 0; round < 6000u; round++) {
+    for (uint32_t i = 0; i < LOW_BYTES; i++) {
+      g_space[LOW_AT + i] = (uint8_t)next(&s);
+    }
+    g_side_exits = round % 7u;
+    uint32_t len = CODE_AT;
+    unsigned insns = 0;
+    const unsigned forms = 1u + round % 13u;
+    for (unsigned i = 0; i < forms; i++) {
+      insns += put_form(g_space, &len, next(&s) ^ (next(&s) << 32));
+    }
+    const uint64_t r = next(&s);
+    if (r % 5u != 0u) { /* a compare or an arithmetic form, then the Jcc */
+      static const uint8_t kFlagWriters[4] = {0x39u, 0x01u, 0x29u, 0x85u};
+      g_space[len++] = kFlagWriters[(r >> 8) % 4u];
+      g_space[len++] = (uint8_t)(0xC0u | (gpr(r >> 12) << 3) | gpr(r >> 16));
+      if ((r >> 28) & 1u) { /* a write between them */
+        g_space[len++] = 0x89u;
+        g_space[len++] = (uint8_t)(0xC0u | (gpr(r >> 32) << 3) | gpr(r >> 36));
+        insns++;
+      }
+      g_space[len++] = 0x0Fu;
+      g_space[len++] = (uint8_t)(0x80u | ((r >> 24) & 15u));
+      insns += 2u;
+    } else {
+      g_space[len++] = 0xE9u;
+      insns++;
+    }
+    put_u32(g_space + len, CODE_AT - (len + 4u));
+    len += 4u;
+    mem.edge_guard = round & 1u ? GUARD : 0u;
+    X86pCpu ci;
+    X86pCpu cj;
+    seed(&ci, &s);
+    cj = ci;
+    X86pJitBlock blk;
+    char reason[192] = {0};
+    g_checks++;
+    if (jit_x64_harness_translate_chained(&mem, CODE_AT, code, 65536, chain, &blk, reason, sizeof reason) !=
+            kX86pJitOk ||
+        blk.insns != insns || blk.write_back_retried) {
+      g_failed++;
+      printf("    FAIL round %u: %u of %u translated (%s)\n", round, blk.insns, insns, reason);
+      x86p_jit_chain_reset(chain);
+      continue;
+    }
+    loops += blk.loops;
+    const uint64_t budget = 1u + (r >> 40) % 6u;
+    const int stops = (r >> 44) % 8u == 0u;
+    uint64_t left = budget;
+    if (!blk.loops) {
+      left = 1u; /* the closing exit is unlinked: once through */
+    }
+    memcpy(g_before, g_space + LOW_AT, LOW_BYTES);
+    X86pStepStatus st = kX86pStepOk;
+    int out = 0;
+    while (!out && st == kX86pStepOk) {
+      unsigned i = 0;
+      for (; i < insns && st == kX86pStepOk; i++) {
+        const uint32_t at = ci.eip;
+        const int near_jcc = g_space[at] == 0x0Fu && (g_space[at + 1u] & 0xF0u) == 0x80u;
+        const int branch = near_jcc || (g_space[at] & 0xF0u) == 0x70u;
+        st = x86p_step(&ci, &mem, NULL);
+        if (branch && i + 1u < insns && ci.eip != at + 2u) {
+          break;
+        }
+      }
+      through++;
+      if (i < insns || ci.eip != CODE_AT) {
+        out = 1;
+        left -= left == 1u; /* an unlinked exit gives back what it took, unless it took the last */
+      } else if (stops && blk.loops) {
+        out = 1;
+      } else if (--left == 0u) {
+        out = 1;
+        spent += blk.loops;
+      }
+    }
+    memcpy(g_interp, g_space + LOW_AT, LOW_BYTES);
+    memcpy(g_space + LOW_AT, g_before, LOW_BYTES);
+    x86p_jit_chain_place(chain, 0u, blk.entry);
+    X86pJitChainRun *run = x86p_jit_chain_run(chain);
+    run->budget = blk.loops ? budget : 100u;
+    run->stop = stops ? CODE_AT : 0u;
+    run->last = CODE_AT;
+    const X86pJitExit got = x86p_jit_enter(&blk, &cj);
+    CHECK(run->last == CODE_AT);
+    CHECK(run->budget == (blk.loops ? left : 100u));
+    x86p_jit_chain_reset(chain);
+    g_checks++;
+    if (st != kX86pStepOk || got != kX86pJitExitBlockEnd || !same(&ci, &cj) ||
+        memcmp(g_interp, g_space + LOW_AT, LOW_BYTES) != 0) {
+      g_failed++;
+      printf("    FAIL round %u: %u instructions, loops %u, interp %d, jit exit %d\n",
+             round,
+             insns,
+             blk.loops,
+             (int)st,
+             (int)got);
+    }
+  }
+  printf("    %u loop(s), %.1f times through each program, %u left on the budget\n", loops, through / 6000.0, spent);
+  CHECK(loops > 2000u);
+  CHECK(spent > 200u);
+  x86p_jit_chain_destroy(chain);
+  jit_x64_harness_code_free(code, 65536);
+}
+
 int main(void) {
   const size_t span = (size_t)UINT32_MAX + 1u + 2u * GUARD;
   void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -780,6 +936,10 @@ int main(void) {
   test_a_branch_after_its_compare_reads_no_record();
   printf("test_an_edge_guard_folds_displacements\n");
   test_an_edge_guard_folds_displacements();
+  printf("test_a_loop_fits_a_minimal_buffer\n");
+  test_a_loop_fits_a_minimal_buffer();
+  printf("test_loops_match_the_interpreter\n");
+  test_loops_match_the_interpreter();
   munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

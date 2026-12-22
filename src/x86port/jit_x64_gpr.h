@@ -118,6 +118,13 @@ void xmm_written(BlockCtx *c, int reg);
    checked build then traps unless every cached register equals memory. */
 void gpr_write_back(BlockCtx *c);
 
+/* The register cache as a loop's closing branch finds it; that cache made to
+   hold at the loop's head, and made to hold again before going back to it
+   (jit_x64_internal.h, LOOPS). */
+void gpr_plan_loop(const BlockCtx *c, LoopPlan *plan);
+void gpr_enter_loop(BlockCtx *c, const LoopPlan *plan);
+void gpr_close_loop(BlockCtx *c, const LoopPlan *plan);
+
 /* The most bytes gpr_write_back emits, in this build. */
 size_t gpr_write_back_bytes(void);
 

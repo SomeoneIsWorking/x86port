@@ -4,6 +4,7 @@
 #include "cond.h"
 #include "jit_leaf_sites.h"
 #include "jit_x64_abi.h"
+#include "jit_x64_cond.h"
 #include "jit_x64_gpr.h"
 #include "jit_x64_internal.h"
 #include "jit_x64_x87_inline.h"
@@ -195,6 +196,23 @@ size_t side_exit_bytes(void) {
   return 96u + gpr_write_back_bytes();
 }
 
+size_t side_tail_bytes(const BlockCtx *c) {
+  return c->nside_exits * side_exit_bytes();
+}
+
+int is_side_exit(const BlockCtx *c, const X86pInsn *insn, size_t room) {
+  return c->chain && insn->op == (uint8_t)kX86pInsnJcc && (int32_t)insn->operand[0].imm >= 0 &&
+         c->nside_exits < MAX_SIDE_EXITS && room >= side_exit_bytes() + X87_FLUSH_BYTES;
+}
+
+int is_loop_back(const BlockCtx *c, const X86pInsn *insn, uint32_t pc, int last_kind, int last_w, size_t room) {
+  if (!c->lazy || !c->chain || pc + insn->length + insn->operand[0].imm != c->eip || x87_track_word(c)) {
+    return 0;
+  }
+  return insn->op == (uint8_t)kX86pInsnJmp || (insn->op == (uint8_t)kX86pInsnJcc && room >= side_exit_bytes() &&
+                                               x86p_x64_cond_is_proven(c, insn->cond, last_kind, last_w));
+}
+
 void emit_side_exits(BlockCtx *c) {
   for (unsigned i = 0; i < c->nside_exits; i++) {
     const SideExit *side = &c->side_exits[i];
@@ -212,6 +230,31 @@ void emit_side_exits(BlockCtx *c) {
       c->e->overflow = 1; /* past what the translator reserved: refuse the block */
     }
   }
+}
+
+void emit_loop_head(BlockCtx *c, const LoopPlan *plan) {
+  c->loop = plan;
+  gpr_enter_loop(c, plan);
+  c->loop_head = x86p_emit_here(c->e);
+}
+
+/*
+ * Back to the head, or out at the run's stop address or with its budget
+ * spent. The run's `last` is this block already: whatever entered it said so.
+ */
+void emit_loop_back(BlockCtx *c) {
+  X86pEmit *e = c->e;
+  X86pEmitSite stopped;
+  gpr_close_loop(c, c->loop);
+  x86p_emit_mov_r64_imm64(e, kX64Rcx, (uint64_t)x86p_jit_chain_base(c->chain));
+  x86p_emit_cmp_m32_imm32(e, kX64Rcx, (int32_t)offsetof(X86pJitChainRun, stop), c->eip);
+  stopped = x86p_emit_jcc_rel32(e, kX86pCondZ);
+  x86p_emit_dec_m64(e, kX64Rcx, (int32_t)offsetof(X86pJitChainRun, budget));
+  x86p_emit_bind_to(e, x86p_emit_jcc_rel32(e, kX86pCondNZ), c->loop_head);
+  x86p_emit_bind(e, stopped);
+  c->gpr_epoch = block_flow_epoch(e); /* that join only comes from above */
+  gpr_write_back(c);
+  emit_epilogue(e, c->eip, kX86pJitExitBlockEnd);
 }
 
 /* The two of the block's last branch, and its side exits. */

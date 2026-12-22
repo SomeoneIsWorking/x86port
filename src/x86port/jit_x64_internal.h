@@ -197,6 +197,36 @@ typedef struct SideExit {
 } SideExit;
 
 /*
+ * LOOPS. A block that ends by going back to its own first instruction keeps
+ * its registers there: the closing branch jumps to the LOOP HEAD, a point
+ * after the entry's loads, instead of leaving through the chain and entering
+ * again. The head is a join, so what holds at it is fixed before the body is
+ * translated: a first translation runs to the closing branch and records the
+ * register cache it finds there (LoopPlan), and the second one makes it hold
+ * at the head: the entry loads those registers, the ones the body leaves dirty
+ * count as dirty from the start, and the closing branch loads what a call in
+ * the body dropped and stores what is dirty and was not promised.
+ *
+ * Going round is a transfer like any other: it steps the run's budget and
+ * leaves at the run's stop address, with every register stored.
+ *
+ * Only where writes are deferred, in a chaining translation, for a JMP or a
+ * Jcc whose condition is proven, with no x87 state in the translator.
+ */
+typedef struct LoopPlan {
+  int on;
+  int membase; /* MEMBASE_REG holds the mapping's base at the head */
+  uint8_t gpr_slot[8];
+  uint8_t xmm_slot[8];
+  unsigned gpr_slots;
+  unsigned xmm_slots;
+  unsigned gpr_live; /* at the head, and the ones newer than memory there */
+  unsigned gpr_dirty;
+  unsigned xmm_live;
+  unsigned xmm_dirty;
+} LoopPlan;
+
+/*
  * Per-block emission state. The fault sites are collected rather than bound as
  * they are made, because they all jump to ONE stub emitted after the normal
  * epilogue.
@@ -297,11 +327,13 @@ typedef struct BlockCtx {
      x86p_cond out of line, after the block's exits, and jumps back. A Jcc ends
      its block, so there is at most one, and X86P_JIT_EPILOGUE_BYTES holds it. */
   int has_cond_slow;
-  SideExit side_exits[MAX_SIDE_EXITS];
+  SideExit side_exits[MAX_SIDE_EXITS + 1u]; /* and a loop's way out */
   unsigned nside_exits;
   X86pEmitSite cond_slow_guard;
   size_t cond_slow_resume;
   uint8_t cond_slow_cond;
+  const LoopPlan *loop; /* LOOPS above; NULL in the translation that records it */
+  size_t loop_head;
 } BlockCtx;
 
 /* The emitter's calls plus bound jump sites. Between two points with the same
@@ -328,6 +360,18 @@ static inline int host_flags_held(const BlockCtx *c) {
 void x86p_x64_emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w);
 void emit_side_exits(BlockCtx *c);
 size_t side_exit_bytes(void);
+
+/* What the side exits so far take after the block's own exits; and whether
+   `insn` leaves through one, or closes a loop (LOOPS), a Jcc's way out of which
+   is a side exit too. `room` is what is left beyond a worst-case instruction
+   and a whole block end. */
+size_t side_tail_bytes(const BlockCtx *c);
+int is_side_exit(const BlockCtx *c, const X86pInsn *insn, size_t room);
+int is_loop_back(const BlockCtx *c, const X86pInsn *insn, uint32_t pc, int last_kind, int last_w, size_t room);
+
+/* The loop's entry and head, and the jump back to it (LOOPS). */
+void emit_loop_head(BlockCtx *c, const LoopPlan *plan);
+void emit_loop_back(BlockCtx *c);
 
 /* Emit the out-of-line x86p_cond path recorded in `c`, if any; after the
    exits. */
@@ -356,6 +400,9 @@ void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, in
  * emit_mem_prepare_w instead.
  */
 X86pHostMem emit_mem_operand_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
+
+/* MEMBASE_REG holds the mapping's base, where its operands use it. */
+void emit_membase(BlockCtx *c);
 
 /* The operand for EA_REG's address, already bounds-checked: the stack forms'
    emit_mem_operand_w. */

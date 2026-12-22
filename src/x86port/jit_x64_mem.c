@@ -208,13 +208,23 @@ void emit_bounds_check(BlockCtx *c, int w, uint32_t insn_eip) {
   note_fault(c, emit_bounds_compare(c->e, &c->plan, w), insn_eip);
 }
 
+void emit_membase(BlockCtx *c) {
+  if (plan_is_identity(&c->plan) || c->plan.host <= (uint64_t)INT32_MAX) {
+    return;
+  }
+  if (!c->membase_live || c->membase_epoch != block_flow_epoch(c->e)) {
+    x86p_emit_mov_r64_imm64(c->e, MEMBASE_REG, c->plan.host);
+    c->membase_live = 1;
+    c->membase_epoch = block_flow_epoch(c->e);
+  }
+}
+
 /* The host operand for the offset into the mapping in `offset` (EA - lo, a
    zero-extended 32-bit value). An identity mapping's offset IS the host
    address. A base below 2 GB is a sign-extended disp32. A base above that is
    held in MEMBASE_REG (jit_x64_internal.h, THE MAPPING BASE REGISTER), loaded
    when the block's flow has not loaded it since the last call or bound jump. */
 static X86pHostMem host_operand(BlockCtx *c, X86pHostReg offset) {
-  X86pEmit *e = c->e;
   const MemPlan *plan = &c->plan;
   if (plan_is_identity(plan)) {
     return x86p_host_mem(offset, 0);
@@ -222,11 +232,7 @@ static X86pHostMem host_operand(BlockCtx *c, X86pHostReg offset) {
   if (plan->host <= (uint64_t)INT32_MAX) {
     return x86p_host_mem(offset, (int32_t)plan->host);
   }
-  if (!c->membase_live || c->membase_epoch != block_flow_epoch(e)) {
-    x86p_emit_mov_r64_imm64(e, MEMBASE_REG, plan->host);
-    c->membase_live = 1;
-    c->membase_epoch = block_flow_epoch(e);
-  }
+  emit_membase(c);
   return x86p_host_mem_index(MEMBASE_REG, offset, 0);
 }
 

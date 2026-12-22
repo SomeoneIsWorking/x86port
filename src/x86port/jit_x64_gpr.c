@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* The host registers the cache hands out, in order (jit_x64_gpr.h, THE HOST
    REGISTERS). The last two are the x87 track's once a block has an x87 form. */
@@ -310,6 +311,60 @@ void gpr_write_back(BlockCtx *c) {
   }
 }
 
+void gpr_plan_loop(const BlockCtx *c, LoopPlan *plan) {
+  const unsigned now = block_flow_epoch(c->e);
+  const int current = c->gpr_epoch == now;
+  plan->on = 1;
+  plan->membase = c->membase_live;
+  memcpy(plan->gpr_slot, c->gpr_slot, sizeof plan->gpr_slot);
+  memcpy(plan->xmm_slot, c->xmm_slot, sizeof plan->xmm_slot);
+  plan->gpr_slots = c->gpr_slots;
+  plan->xmm_slots = c->xmm_slots;
+  plan->gpr_live = current ? c->gpr_live : 0u;
+  plan->gpr_dirty = current ? c->gpr_dirty : 0u;
+  plan->xmm_live = current ? c->xmm_live : 0u;
+  plan->xmm_dirty = current ? c->xmm_dirty : 0u;
+}
+
+/* The plan's registers loaded where they are not live. */
+static void load_planned(BlockCtx *c, const LoopPlan *plan) {
+  for (int r = 0; r < 8; r++) {
+    if (plan->gpr_live & (1u << r)) {
+      (void)gpr_source(c, r, kX64Rax);
+    }
+    if (plan->xmm_live & (1u << r)) {
+      (void)xmm_load(c, r, kX64Xmm0);
+    }
+  }
+  if (plan->membase) {
+    emit_membase(c);
+  }
+}
+
+void gpr_enter_loop(BlockCtx *c, const LoopPlan *plan) {
+  refresh(c);
+  memcpy(c->gpr_slot, plan->gpr_slot, sizeof c->gpr_slot);
+  memcpy(c->xmm_slot, plan->xmm_slot, sizeof c->xmm_slot);
+  c->gpr_slots = plan->gpr_slots;
+  c->xmm_slots = plan->xmm_slots;
+  load_planned(c, plan);
+  c->gpr_dirty = plan->gpr_dirty;
+  c->xmm_dirty = plan->xmm_dirty;
+}
+
+void gpr_close_loop(BlockCtx *c, const LoopPlan *plan) {
+  refresh(c);
+  for (int r = 0; r < 8; r++) {
+    if (~plan->gpr_dirty & (1u << r)) {
+      gpr_write_back_reg(c, r);
+    }
+    if (~plan->xmm_dirty & (1u << r)) {
+      xmm_sync(c, r);
+    }
+  }
+  load_planned(c, plan);
+}
+
 int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, int last_w) {
   X86pHostAlu host;
   X86pFlagKind kind;
@@ -350,9 +405,8 @@ int insn_defers_writes(const BlockCtx *c, const X86pInsn *insn, int last_kind, i
 }
 
 size_t gpr_write_back_bytes(void) {
-  /* Seven dword stores and eight sixteen-byte ones, and the checked build's
-     comparison of every cached register after them. */
-  return X86P_JIT_GPR_CHECK ? 640u : 112u;
+  /* The checked build compares every cached register after them. */
+  return X86P_JIT_GPR_CHECK ? 640u : X86P_JIT_WRITE_BACK_BYTES;
 }
 
 void gpr_forget(BlockCtx *c) {
