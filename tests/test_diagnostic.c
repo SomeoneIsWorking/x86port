@@ -1,5 +1,6 @@
 #include "diagnostic.h"
 #include "flags.h"
+#include "no_core_dump.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -105,6 +106,7 @@ static void test_shipping_contract_failure_uses_sink_then_aborts(void) {
   if (pid == 0) {
     X86pFlags flags = {0};
 
+    no_core_dump();
     (void)close(descriptors[0]);
     x86p_diagnostic_set_sink(pipe_sink, &descriptors[1]);
     x86p_flags_set(&flags, kX86pFlagsAdd, 1u, 2u, 3u, 3);

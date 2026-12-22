@@ -20,6 +20,7 @@
  * believe hardware agreement was demonstrated.
  */
 #include "flags.h"
+#include "no_core_dump.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -134,6 +135,7 @@ static void test_shift_by_zero_is_refused(void) {
   pid_t pid = fork();
   if (pid == 0) {
     X86pFlags f;
+    no_core_dump();
     memset(&f, 0, sizeof f);
     fclose(stderr); /* the refusal text is expected; do not clutter the run */
     x86p_flags_set(&f, kX86pFlagsShl, 0x12u, 0u, 0x12u, 1);

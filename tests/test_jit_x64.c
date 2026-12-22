@@ -31,6 +31,7 @@
 #include "exec.h"
 #include "jit_x64.h"
 #include "jit_x64_harness.h"
+#include "no_core_dump.h"
 #include "simd.h"
 
 #include <stdio.h>
@@ -2577,6 +2578,7 @@ static int wrapping_load_signal(uint8_t *base, uint32_t guard) {
   put_jmp(p, guest + 5u, guest + 0x700u);
   const pid_t child = fork();
   if (child == 0) {
+    no_core_dump();
     void *code = jit_x64_harness_code_alloc(4096);
     X86pJitBlock blk;
     if (!code || translate_whole_space(guest, guard, code, &blk) != kX86pJitOk) {
