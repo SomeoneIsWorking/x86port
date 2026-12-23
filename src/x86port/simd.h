@@ -23,12 +23,10 @@
  *   - 3DNow! is deliberately not IEEE-754 and has its own module. This one
  *     calls it rather than restating it.
  *
- * WHAT IS REFUSED BY NAME, and why refusing is the honest answer:
- * RCPPS, RCPSS, RSQRTPS, RSQRTSS and the 3DNow! approximation family produce
- * results from hardware tables. Writing 1.0f/x differs in the low bits, so the
- * SSE four run as the host's own instruction where the host is x86
- * (simd_approx.h) and are refused by name elsewhere; the 3DNow! family is
- * refused by name everywhere.
+ * APPROXIMATIONS come from hardware tables, so their low bits differ between
+ * processors. The architecture bounds the error of RCPPS, RCPSS, RSQRTPS and
+ * RSQRTSS, and simd_approx.h keeps to that bound on every host. The 3DNow!
+ * family is refused by name everywhere.
  */
 #ifndef X86PORT_SIMD_H
 #define X86PORT_SIMD_H

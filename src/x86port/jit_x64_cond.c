@@ -303,14 +303,6 @@ void x86p_x64_emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last
 /* SETcc materialises the canonical condition evaluator's 0/1 result without
    touching guest flags. A memory destination computes the condition first,
    then preserves it in RCX while the shared address/bounds path uses RAX. */
-int x86p_x64_cmovcc_is_emittable(const X86pInsn *insn) {
-  const X86pOperand *dst = &insn->operand[0], *src = &insn->operand[1];
-  const int w = dst->size;
-  return insn->cond < (uint8_t)kX86pCondCount && insn->operands == 2 && (w == 2 || w == 4) &&
-         dst->kind == kX86pOperandReg && dst->reg >= 0 && dst->reg < 8 && src->size == w &&
-         ((src->kind == kX86pOperandReg && src->reg >= 0 && src->reg < 8) || src->kind == kX86pOperandMem);
-}
-
 void x86p_x64_emit_cmovcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w) {
   const X86pOperand *dst = &insn->operand[0], *src = &insn->operand[1];
   const int w = dst->size;

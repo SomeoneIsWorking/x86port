@@ -392,6 +392,7 @@ static void test_memory_forms_match_the_interpreter(void) {
 
 /* A run of accesses with nothing between them that calls or joins loads the
    base once, and forms no host pointer. */
+#if defined(__x86_64__) || defined(_M_X64) /* it reads x64 code */
 static void test_one_base_load_per_straight_run(void) {
   void *code = jit_x64_harness_code_alloc(65536);
   CHECK(code != NULL);
@@ -432,6 +433,7 @@ static void test_one_base_load_per_straight_run(void) {
   CHECK(pointers == 0u);
   jit_x64_harness_code_free(code, 65536);
 }
+#endif
 
 /* Back the bottom and the top page of a 4 GB reservation, and run the
    differential through it; the base load count only where the base is high. */
@@ -444,10 +446,12 @@ static int run_space(uint8_t *space) {
   }
   printf("test_memory_forms_match_the_interpreter (host base %p)\n", (void *)g_space);
   test_memory_forms_match_the_interpreter();
+#if defined(__x86_64__) || defined(_M_X64)
   if ((uintptr_t)g_space > (uintptr_t)INT32_MAX) {
     printf("test_one_base_load_per_straight_run\n");
     test_one_base_load_per_straight_run();
   }
+#endif
   return 1;
 }
 

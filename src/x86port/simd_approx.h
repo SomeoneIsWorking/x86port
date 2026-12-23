@@ -1,5 +1,6 @@
-/* RCPPS, RCPSS, RSQRTPS and RSQRTSS: the hardware's table approximations, which only an x86 host
- * reproduces, by running the same instruction. Other hosts refuse them by name. */
+/* RCPPS, RCPSS, RSQRTPS and RSQRTSS. The architecture bounds their relative error at 1.5 * 2^-12 and
+ * leaves the bits to each processor's tables, which differ between vendors. An x86 host runs its own
+ * instruction; any other computes the rounded quotient, which lies inside that bound. */
 #ifndef X86PORT_SIMD_APPROX_H
 #define X86PORT_SIMD_APPROX_H
 
@@ -7,9 +8,7 @@
 extern "C" {
 #endif
 
-/* Nonzero when this host computes the approximations. */
-int x86p_simd_approx_available(void);
-/* Four lanes of 1/x or 1/sqrt(x) from `src` into `dst`; no-ops where unavailable. */
+/* Four lanes of 1/x or 1/sqrt(x) from `src` into `dst`. */
 void x86p_simd_rcpps(void *dst, const void *src);
 void x86p_simd_rsqrtps(void *dst, const void *src);
 float x86p_simd_rcpss(float x);

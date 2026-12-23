@@ -196,6 +196,13 @@ typedef struct BlockCtx {
  */
 void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
 
+/* Its parts, for an address no operand spells: EA_REG = the linear address of
+   `o`, then HOSTPTR_REG for the `w` bytes at EA_REG. */
+void emit_effective_address(X86pA64Emit *e, const X86pOperand *o);
+void emit_checked_host_pointer(BlockCtx *c, uint32_t insn_eip, int w);
+/* `site` jumps to the block's fault stub, which reports FAULTPC_REG. */
+void note_fault(BlockCtx *c, X86pA64EmitSite site);
+
 /* Shared CPU-layout and host-instruction primitives for emission families. */
 static inline int32_t reg_off(int index) {
   return (int32_t)(offsetof(X86pCpu, reg) + (size_t)index * sizeof(uint32_t));
@@ -291,6 +298,17 @@ void emit_loop(BlockCtx *c, const X86pInsn *insn, uint32_t target, uint32_t next
    when the block knows who wrote them (`last_kind`, `last_w`), else x86p_cond. */
 void emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, int last_kind, int last_w);
 void emit_setcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w);
+
+void emit_cmovcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w);
+
+/* The forms of jit_call_forms.h (jit_arm64_calls.c). */
+void emit_simd_call(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_exchange_rmw(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_cmpxchg8b(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_string(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
+void emit_stack_all(BlockCtx *c, uint8_t op, uint32_t pc);
 
 void emit_alu_helper(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 

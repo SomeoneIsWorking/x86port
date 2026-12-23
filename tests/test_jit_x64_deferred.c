@@ -57,7 +57,16 @@ static int g_failed;
 #define EBP_AT (LOW_AT + 0x8000u) /* MOV and SSE memory operands: [EBP - 0x80..0x7F] */
 #define STRING_AT (LOW_AT + 0x9000u)
 #define GUARD 0x10000u /* on both sides of the space */
+/* Deferred writes, side exits, loops and long blocks are the x64 backend's.
+   Another backend runs the same straight-line programs, cut to its block
+   length, against the interpreter, and nothing that measures those. */
+#if defined(__x86_64__) || defined(_M_X64)
+#define X64_BACKEND 1
 #define MAX_PROGRAM_INSNS 200u
+#else
+#define X64_BACKEND 0
+#define MAX_PROGRAM_INSNS 60u
+#endif
 
 static uint8_t *g_space;
 static uint8_t g_before[LOW_BYTES];
@@ -540,12 +549,14 @@ static X86pMem whole_space(uint32_t guard) {
   return mem;
 }
 
+#if X64_BACKEND
 /* The accessible bytes alone. */
 static void bound(X86pMem *mem) {
   mem->host = g_space + LOW_AT;
   mem->lo = LOW_AT;
   mem->size = LOW_BYTES;
 }
+#endif
 
 /* Generates a program at CODE_AT ending in one of three terminators; returns
    the instruction count the block must translate. */
@@ -607,7 +618,7 @@ static void test_deferred_writes_match_the_interpreter(void) {
     for (uint32_t i = 0; i < LOW_BYTES; i++) {
       g_space[LOW_AT + i] = (uint8_t)next(&s);
     }
-    const int chained = chain && (round >> 1 & 1u);
+    const int chained = X64_BACKEND && chain && (round >> 1 & 1u);
     g_side_exits = chained ? 6u : 0u;
     const unsigned insns = program(&s, round);
     mem.edge_guard = round & 1u ? GUARD : 0u;
@@ -665,14 +676,15 @@ static void test_deferred_writes_match_the_interpreter(void) {
     }
   }
   printf("    %lu register write(s) deferred, %u block(s) retranslated by the fail-safe\n", deferred, retried);
-  CHECK(deferred > 4000u);
+  CHECK(!X64_BACKEND || deferred > 4000u);
   CHECK(retried == 0u);
   printf("    %u program(s) left through a side exit\n", taken);
-  CHECK(taken > 200u);
+  CHECK(!X64_BACKEND || taken > 200u);
   x86p_jit_chain_destroy(chain);
   jit_x64_harness_code_free(code, 65536);
 }
 
+#if X64_BACKEND
 /* A whole-space span without a guard bounds-checks every access, and a
    bounded span is test_jit_x64's: both deliver faults to the guest, so
    neither defers a write. */
@@ -1023,6 +1035,8 @@ static void test_loops_match_the_interpreter(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+#endif /* X64_BACKEND */
+
 int main(void) {
   const size_t span = (size_t)UINT32_MAX + 1u + 2u * GUARD;
   void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -1037,6 +1051,7 @@ int main(void) {
   }
   printf("test_deferred_writes_match_the_interpreter\n");
   test_deferred_writes_match_the_interpreter();
+#if X64_BACKEND
   printf("test_fault_delivering_mappings_store_every_write\n");
   test_fault_delivering_mappings_store_every_write();
   printf("test_flag_records_die_across_memory_moves\n");
@@ -1053,6 +1068,7 @@ int main(void) {
   test_a_loop_fits_a_minimal_buffer();
   printf("test_loops_match_the_interpreter\n");
   test_loops_match_the_interpreter();
+#endif
   munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

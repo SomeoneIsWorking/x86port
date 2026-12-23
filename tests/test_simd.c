@@ -20,15 +20,19 @@
  * extremes at each element width, alternating signs, and shift counts at, one
  * below and one above every lane width.
  *
- * On a non-x86 host it says loudly that no oracle ran rather than passing.
+ * A host that cannot run them compares with digests of the same results,
+ * recorded where the silicon confirmed them (simd_digests.inc).
  */
 #include "cpu.h"
 #include "decode.h"
 #include "flags.h"
 #include "oracle_code.h"
 #include "simd.h"
+#include "simd_approx.h"
 #include "x87.h"
 
+#include <inttypes.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,11 +43,24 @@
 #define HAVE_ORACLE 0
 #endif
 
-#if HAVE_ORACLE
 static unsigned long g_checks;
 static unsigned long g_failed;
+#if HAVE_ORACLE
 static unsigned long g_oracle_runs;
 #endif
+
+/* FNV-1a over the model's results for one case, which the oracle host has
+   checked byte for byte against its CPU. simd_digests.inc records them, so a
+   host without the oracle still compares every input with x86 hardware. */
+#define DIGEST_START UINT64_C(0xCBF29CE484222325)
+static uint64_t g_digest;
+
+static const struct {
+  const char *name;
+  uint64_t digest;
+} kDigests[] = {
+#include "simd_digests.inc"
+};
 
 /* How the instruction under test names its operands. */
 typedef enum Form {
@@ -408,11 +425,11 @@ static const uint64_t kDoubleInputs[][4] = {
     {0xFFF8000000000000u, 0x3FF0000000000000u, 0x3FF0000000000000u, 0x7FF4000000000000u}, /* -qNaN, 1 | 1, sNaN */
 };
 
-#if HAVE_ORACLE
-static JcCodeRegion g_code_region;
-
 /* The arithmetic flags COMISS/COMISD define: ZF, PF and CF set, OF, SF, AF clear. */
 static const uint32_t kResultFlags = 0x8D5u;
+
+#if HAVE_ORACLE
+static JcCodeRegion g_code_region;
 
 /* in[0..15] destination, in[16..31] source; out receives the destination. */
 static void oracle(const Case *c, uint8_t imm, const uint8_t *in, uint8_t *out) {
@@ -492,6 +509,7 @@ static void oracle(const Case *c, uint8_t imm, const uint8_t *in, uint8_t *out) 
 static void run_case(const Case *c, uint8_t imm, const uint8_t *in) {
 #if HAVE_ORACLE
   uint8_t real[16];
+#endif
   uint8_t got[16];
   X86pCpu cpu;
   X86pInsn insn;
@@ -499,7 +517,9 @@ static void run_case(const Case *c, uint8_t imm, const uint8_t *in) {
   int has_imm = has_imm_form(c->form);
   unsigned compared = (c->form == kFormToGpr || c->form == kFormFlags) ? 4u : bytes;
 
+#if HAVE_ORACLE
   oracle(c, imm, in, real);
+#endif
 
   memset(&insn, 0, sizeof insn);
   insn.op = (uint8_t)kX86pInsnSimd;
@@ -559,11 +579,13 @@ static void run_case(const Case *c, uint8_t imm, const uint8_t *in) {
     memcpy(got, &cpu.reg[0], 4);
   } else if (c->form == kFormFlags) {
     uint32_t e = x86p_eflags(&cpu.flags) & kResultFlags;
+    memcpy(got, &e, 4);
+#if HAVE_ORACLE
     uint32_t h;
     memcpy(&h, real, 4);
     h &= kResultFlags;
     memcpy(real, &h, 4);
-    memcpy(got, &e, 4);
+#endif
   } else if (bytes == 8u) {
     uint64_t q = 0u;
     (void)x86p_x87_mmx_read(&cpu.x87, 0, &q);
@@ -571,7 +593,11 @@ static void run_case(const Case *c, uint8_t imm, const uint8_t *in) {
   } else {
     memcpy(got, cpu.xmm[0], 16);
   }
+  for (unsigned i = 0; i < compared; i++) {
+    g_digest = (g_digest ^ got[i]) * UINT64_C(0x100000001B3);
+  }
 
+#if HAVE_ORACLE
   g_checks++;
   if (memcmp(real, got, compared) != 0) {
     unsigned i;
@@ -594,20 +620,93 @@ static void run_case(const Case *c, uint8_t imm, const uint8_t *in) {
     }
     printf("\n");
   }
-#else
-  (void)c;
-  (void)imm;
-  (void)in;
 #endif
 }
 
-int main(void) {
+/* The approximations have no recorded bits: every processor's differ (simd_approx.h). */
+static int is_approximation(X86pSimdOp op) {
+  return op == kX86pSimdRcpps || op == kX86pSimdRcpss || op == kX86pSimdRsqrtps || op == kX86pSimdRsqrtss;
+}
+
+static void check_digest(const Case *c, int print) {
+  if (is_approximation(c->op)) {
+    return;
+  }
+  if (print) {
+    printf("{\"%s\", UINT64_C(0x%016" PRIX64 ")},\n", c->name, g_digest);
+    return;
+  }
+  g_checks++;
+  for (unsigned i = 0; i < sizeof kDigests / sizeof kDigests[0]; i++) {
+    if (strcmp(kDigests[i].name, c->name) == 0) {
+      if (kDigests[i].digest != g_digest) {
+        g_failed++;
+        printf("    FAIL %s: the results differ from those recorded on x86 hardware\n", c->name);
+      }
+      return;
+    }
+  }
+  g_failed++;
+  printf("    FAIL %s: no digest recorded; run this test with --digests on an x86-64 host\n", c->name);
+}
+
+/* Every form's special values, and the architecture's bound over the normal range. */
+static void test_approximations(void) {
+  static const uint32_t kSpecial[][3] = {
+      /* input, 1/x, 1/sqrt(x) */
+      {0x00000000u, 0x7F800000u, 0x7F800000u},
+      {0x80000000u, 0xFF800000u, 0xFF800000u},
+      {0x00000001u, 0x7F800000u, 0x7F800000u},
+      {0x807FFFFFu, 0xFF800000u, 0xFF800000u},
+      {0x7F800000u, 0x00000000u, 0x00000000u},
+      {0xFF800000u, 0x80000000u, 0xFFC00000u},
+      {0xBF800000u, 0xBF800000u, 0xFFC00000u}, /* 1/-1 is inexact on hardware: only the root is compared */
+      {0x7F800001u, 0x7FC00001u, 0x7FC00001u},
+      {0xFFC00005u, 0xFFC00005u, 0xFFC00005u},
+      {0x7F7FFFFFu, 0x00000000u, 0x1F800000u}, /* a reciprocal below the normal range is zero */
+  };
+  const double bound = 1.5 / 4096.0;
+  for (unsigned i = 0; i < sizeof kSpecial / sizeof kSpecial[0]; i++) {
+    float x, r, q;
+    uint32_t rb, qb;
+    memcpy(&x, &kSpecial[i][0], sizeof x);
+    r = x86p_simd_rcpss(x);
+    q = x86p_simd_rsqrtss(x);
+    memcpy(&rb, &r, sizeof rb);
+    memcpy(&qb, &q, sizeof qb);
+    g_checks++;
+    if ((kSpecial[i][0] != 0xBF800000u && rb != kSpecial[i][1]) ||
+        (kSpecial[i][0] != 0x7F7FFFFFu && qb != kSpecial[i][2])) {
+      g_failed++;
+      printf("    FAIL approximation of %08X: 1/x %08X, 1/sqrt(x) %08X\n", kSpecial[i][0], rb, qb);
+    }
+  }
+  for (uint32_t bits = 0x00800000u; bits < 0x7E000000u; bits += 0x00012345u) {
+    float in[4], r[4], q[4];
+    memcpy(&in[0], &bits, sizeof in[0]);
+    in[1] = in[2] = in[3] = in[0];
+    x86p_simd_rcpps(r, in);
+    x86p_simd_rsqrtps(q, in);
+    g_checks++;
+    if (fabs((double)r[3] * in[3] - 1.0) > bound || fabs((double)q[3] * sqrt((double)in[3]) - 1.0) > bound) {
+      g_failed++;
+      printf("    FAIL approximation of %08X is outside the architecture's bound\n", bits);
+      return;
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  const int print = argc > 1 && strcmp(argv[1], "--digests") == 0;
   unsigned i;
   unsigned v;
   static const uint8_t kImms[] = {0x00u, 0x1Bu, 0x93u, 0xE4u, 0x01u, 0x07u, 0x02u, 0x05u, 0x06u, 0x08u, 0x0Fu, 0x10u};
 
-  printf("test MMX and SSE against the host CPU\n");
+  if (!print) {
+    printf("test MMX and SSE against x86 hardware\n");
+  }
   for (i = 0; i < sizeof kCases / sizeof kCases[0]; i++) {
+    g_digest = DIGEST_START;
     for (v = 0; v < sizeof kInputs / sizeof kInputs[0]; v++) {
       unsigned m;
       for (m = 0; m < sizeof kImms / sizeof kImms[0]; m++) {
@@ -628,7 +727,12 @@ int main(void) {
         }
       }
     }
+    check_digest(&kCases[i], print);
   }
+  if (print) {
+    return g_failed ? 1 : 0;
+  }
+  test_approximations();
 
 #if HAVE_ORACLE
   if (g_oracle_runs == 0u) {
@@ -638,9 +742,8 @@ int main(void) {
   printf(
       "%lu check(s), %lu failure(s); %lu instruction(s) executed on the host CPU\n", g_checks, g_failed, g_oracle_runs);
   jc_code_region_destroy(&g_code_region);
-  return g_failed ? 1 : 0;
 #else
-  printf("SKIP: x86-64 hardware oracle unavailable; 0 host instructions executed, MMX and SSE unchecked.\n");
-  return 77;
+  printf("%lu check(s), %lu failure(s) against results recorded on x86 hardware\n", g_checks, g_failed);
 #endif
+  return g_failed ? 1 : 0;
 }

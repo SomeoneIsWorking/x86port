@@ -6,6 +6,7 @@
 #include "decode.h"
 #include "emit_x64.h"
 #include "flags.h"
+#include "jit_call_forms.h"
 #include "jit_flag_liveness.h"
 #include "jit_x64_cond.h"
 #include "jit_x64_gpr.h"
@@ -216,19 +217,19 @@ static int can_emit(const X86pInsn *insn) {
   case kX86pInsnShrd:
     return double_shift_is_emittable(insn);
   case kX86pInsnBit:
-    return bit_is_emittable(insn);
+    return x86p_jit_bit_is_callable(insn);
   case kX86pInsnBsf:
   case kX86pInsnBsr:
-    return bit_scan_is_emittable(insn);
+    return x86p_jit_bit_scan_is_callable(insn);
   case kX86pInsnCmovcc:
-    return x86p_x64_cmovcc_is_emittable(insn);
+    return x86p_jit_cmovcc_is_callable(insn);
   case kX86pInsnXadd:
   case kX86pInsnCmpxchg:
-    return exchange_rmw_is_emittable(insn);
+    return x86p_jit_exchange_rmw_is_callable(insn);
   case kX86pInsnCmpxchg8b:
-    return insn->operands == 1 && insn->operand[0].kind == kX86pOperandMem && !insn->operand[0].addr16;
+    return x86p_jit_cmpxchg8b_is_callable(insn);
   case kX86pInsnSimd:
-    return simd_bits_is_emittable(insn) || simd_call_is_emittable(insn);
+    return simd_bits_is_emittable(insn) || x86p_jit_simd_is_callable(insn);
   case kX86pInsnMov:
     return mov_is_emittable(insn);
   case kX86pInsnMovzx:

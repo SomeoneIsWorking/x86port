@@ -100,6 +100,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     src/x86port/jit_arm64_cond.c
     src/x86port/jit_arm64_integer.c
     src/x86port/jit_arm64_alu.c
+    src/x86port/jit_arm64_calls.c
     src/x86port/jit_arm64_branch.c
     src/x86port/jit_arm64_simd.c
     src/x86port/jit_arm64_x87_register.c
@@ -176,6 +177,7 @@ add_library(x86port_runtime STATIC
   src/x86port/emit_x64.c
   src/x86port/emit_arm64.c
   src/x86port/emit_wasm.c
+  src/x86port/jit_call_forms.c
   src/x86port/jit_status.c
   src/x86port/jit_wasm_imports.c
   src/x86port/jit_wasm_bitops.c

@@ -361,6 +361,59 @@ static void test_double_shift_publication_preserves_masked_zero_and_unaligned_bo
   CHECK(x86p_flag_of(&cpu.flags) == 0);
 }
 
+/* The guest may place a locked operand anywhere; every offset within and
+   across two quadwords gives the same answer and leaves its neighbours. */
+static void test_exchanges_work_at_every_alignment(void) {
+  _Alignas(8) uint8_t bytes[24];
+  static const uint32_t kWidths[] = {1u, 2u, 4u};
+  for (unsigned at = 0; at < 16u; at++) {
+    for (unsigned i = 0; i < 3u; i++) {
+      const uint32_t w = kWidths[i];
+      const uint32_t mask = w == 4u ? UINT32_MAX : (1u << (w * 8u)) - 1u;
+      uint8_t want[sizeof bytes];
+      uint32_t old = 0u;
+      X86pCpu cpu;
+      for (unsigned k = 0; k < sizeof bytes; k++) {
+        want[k] = bytes[k] = (uint8_t)(0xF1u + 7u * k);
+      }
+      memcpy(&old, bytes + at, w);
+      x86p_cpu_reset(&cpu);
+      cpu.reg[kX86pEdx] = 0x89ABCDEFu & mask;
+      const uint32_t sum = (old + cpu.reg[kX86pEdx]) & mask;
+      memcpy(want + at, &sum, w);
+      x86p_cpu_xadd(&cpu, bytes + at, kX86pEdx, w);
+      CHECK(memcmp(bytes, want, sizeof bytes) == 0);
+      CHECK_EQ_U(cpu.reg[kX86pEdx], old);
+
+      const uint32_t desired = 0x13579BDFu & mask;
+      cpu.reg[kX86pEcx] = desired;
+      cpu.reg[kX86pEax] = sum ^ 1u;
+      x86p_cpu_cmpxchg(&cpu, bytes + at, kX86pEcx, w);
+      CHECK(memcmp(bytes, want, sizeof bytes) == 0);
+      CHECK_EQ_U(cpu.reg[kX86pEax], sum);
+      CHECK(!x86p_flag_zf(&cpu.flags));
+      memcpy(want + at, &desired, w);
+      x86p_cpu_cmpxchg(&cpu, bytes + at, kX86pEcx, w);
+      CHECK(memcmp(bytes, want, sizeof bytes) == 0);
+      CHECK(x86p_flag_zf(&cpu.flags));
+    }
+    X86pCpu cpu;
+    uint8_t want[sizeof bytes];
+    x86p_cpu_reset(&cpu);
+    memcpy(want, bytes, sizeof bytes);
+    cpu.reg[kX86pEbx] = 0x01234567u;
+    cpu.reg[kX86pEcx] = 0x76543210u;
+    x86p_cpu_cmpxchg8b(&cpu, bytes + at); /* reports what is there */
+    CHECK(!x86p_flag_zf(&cpu.flags));
+    CHECK(memcmp(bytes, want, sizeof bytes) == 0);
+    x86p_cpu_cmpxchg8b(&cpu, bytes + at);
+    CHECK(x86p_flag_zf(&cpu.flags));
+    memcpy(want + at, &cpu.reg[kX86pEbx], 4u);
+    memcpy(want + at + 4u, &cpu.reg[kX86pEcx], 4u);
+    CHECK(memcmp(bytes, want, sizeof bytes) == 0);
+  }
+}
+
 int main(void) {
   RUN(test_register_order_is_the_encoding_order);
   RUN(test_byte_registers_alias_high_bytes);
@@ -374,6 +427,7 @@ int main(void) {
   RUN(test_faulting_push_leaves_esp_alone);
   RUN(test_identity_mapping_is_not_an_unconfigured_one);
   RUN(test_double_shift_publication_preserves_masked_zero_and_unaligned_bounds);
+  RUN(test_exchanges_work_at_every_alignment);
   printf("%d check(s), %d failed, %d failing test(s)\n", g_checks, g_failed, g_test_failed);
   return g_test_failed ? 1 : 0;
 }

@@ -207,7 +207,77 @@ void x86p_cpu_bit_scan(X86pCpu *cpu, uint32_t reg, uint32_t source, uint32_t rev
   x86p_flags_set_explicit(&cpu->flags, flags);
 }
 
+/*
+ * x86 performs a locked operation at any alignment; AArch64 raises an
+ * alignment fault for one that is not naturally aligned. There, an operand
+ * inside one aligned quadword is exchanged through that quadword, so it stays
+ * atomic against every other access. One that straddles two quadwords has no
+ * host atomic: it takes a process-wide lock, which holds against the other
+ * straddling operations alone.
+ */
+#if defined(__aarch64__) || defined(_M_ARM64)
+static int is_misaligned(const void *destination, uint32_t width) {
+  return ((uintptr_t)destination & (width - 1u)) != 0u;
+}
+
+/* Stores `desired` if the operand holds *seen, else reports what it holds. */
+static int misaligned_compare_exchange(void *destination, uint64_t *seen, uint64_t desired, uint32_t width) {
+  static char straddle_lock;
+  const uint32_t offset = (uint32_t)((uintptr_t)destination & 7u);
+  if (offset + width > 8u) {
+    uint64_t held = 0u;
+    while (__atomic_test_and_set(&straddle_lock, __ATOMIC_ACQUIRE)) {
+    }
+    memcpy(&held, destination, width);
+    const int equal = held == *seen;
+    if (equal) {
+      memcpy(destination, &desired, width);
+    }
+    __atomic_clear(&straddle_lock, __ATOMIC_RELEASE);
+    *seen = held;
+    return equal;
+  }
+  /* A misaligned operand inside a quadword is narrower than it. */
+  uint64_t *quad = (uint64_t *)((uint8_t *)destination - offset);
+  const uint32_t shift = offset * 8u;
+  const uint64_t mask = ((UINT64_C(1) << (width * 8u)) - 1u) << shift;
+  uint64_t whole = __atomic_load_n(quad, __ATOMIC_SEQ_CST);
+  for (;;) {
+    const uint64_t held = (whole & mask) >> shift;
+    if (held != *seen) {
+      *seen = held;
+      return 0;
+    }
+    const uint64_t next = (whole & ~mask) | ((desired << shift) & mask);
+    if (__atomic_compare_exchange_n(quad, &whole, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      return 1;
+    }
+  }
+}
+#else
+static int is_misaligned(const void *destination, uint32_t width) {
+  (void)destination;
+  (void)width;
+  return 0;
+}
+
+static int misaligned_compare_exchange(void *destination, uint64_t *seen, uint64_t desired, uint32_t width) {
+  (void)destination;
+  (void)seen;
+  (void)desired;
+  (void)width;
+  return 0;
+}
+#endif
+
 static uint32_t atomic_fetch_add_w(void *destination, uint32_t addend, uint32_t width) {
+  if (is_misaligned(destination, width)) {
+    const uint64_t mask = (UINT64_C(1) << (width * 8u)) - 1u;
+    uint64_t seen = 0u;
+    while (!misaligned_compare_exchange(destination, &seen, (seen + addend) & mask, width)) {
+    }
+    return (uint32_t)seen;
+  }
   switch (width) {
   case 1:
     return __atomic_fetch_add((uint8_t *)destination, (uint8_t)addend, __ATOMIC_SEQ_CST);
@@ -220,6 +290,11 @@ static uint32_t atomic_fetch_add_w(void *destination, uint32_t addend, uint32_t 
 
 /* Returns the destination's value before the operation; it is `expected` on success. */
 static uint32_t atomic_compare_exchange_w(void *destination, uint32_t expected, uint32_t desired, uint32_t width) {
+  if (is_misaligned(destination, width)) {
+    uint64_t seen = expected;
+    (void)misaligned_compare_exchange(destination, &seen, desired, width);
+    return (uint32_t)seen;
+  }
   switch (width) {
   case 1: {
     uint8_t seen = (uint8_t)expected;
@@ -262,7 +337,9 @@ void x86p_cpu_cmpxchg8b(X86pCpu *cpu, void *destination) {
   uint64_t seen = ((uint64_t)cpu->reg[kX86pEdx] << 32) | cpu->reg[kX86pEax];
   const uint64_t desired = ((uint64_t)cpu->reg[kX86pEcx] << 32) | cpu->reg[kX86pEbx];
   const int equal =
-      __atomic_compare_exchange_n((uint64_t *)destination, &seen, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      is_misaligned(destination, 8u)
+          ? misaligned_compare_exchange(destination, &seen, desired, 8u)
+          : __atomic_compare_exchange_n((uint64_t *)destination, &seen, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
   uint32_t flags = x86p_eflags(&cpu->flags) & ~X86P_ZF;
   if (equal) {
     flags |= X86P_ZF;

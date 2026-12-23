@@ -451,3 +451,24 @@ void emit_setcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_k
   }
   x86p_a64_emit_store8_reg(c->e, CPU_REG, reg_off_w(dst->reg, 1), kA64X0);
 }
+
+void emit_cmovcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w) {
+  const X86pOperand *dst = &insn->operand[0], *src = &insn->operand[1];
+  const int w = dst->size;
+
+  c->conds++;
+  emit_condition_value(c, insn->cond, last_kind, last_w);
+  /* CARRY_REG survives the address computation; the source is read, and may
+     fault, whether or not the condition holds. */
+  x86p_a64_emit_mov_w_w(c->e, CARRY_REG, kA64X0);
+  if (src->kind == kX86pOperandMem) {
+    emit_mem_prepare_w(c, src, insn_eip, w);
+    emit_load_w(c->e, kA64X1, HOSTPTR_REG, 0, w);
+  } else {
+    emit_load_w(c->e, kA64X1, CPU_REG, reg_off(src->reg), w);
+  }
+  emit_load_w(c->e, kA64X0, CPU_REG, reg_off(dst->reg), w);
+  x86p_a64_emit_tst_w_w(c->e, CARRY_REG, CARRY_REG);
+  x86p_a64_emit_csel_w(c->e, kA64CondNe, kA64X0, kA64X1, kA64X0);
+  emit_store_w(c->e, CPU_REG, reg_off(dst->reg), kA64X0, w);
+}

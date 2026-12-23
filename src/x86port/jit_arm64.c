@@ -34,6 +34,7 @@
 #include "jit_arm64_x87.h"
 #include "jit_arm64_x87_cache.h"
 #include "jit_arm64_x87_inline.h"
+#include "jit_call_forms.h"
 #include "jit_flag_liveness.h"
 #include "simd.h"
 #include "string_ops.h"
@@ -195,8 +196,23 @@ static int can_emit(const X86pInsn *insn) {
   case kX86pInsnShld:
   case kX86pInsnShrd:
     return double_shift_is_emittable(insn);
+  case kX86pInsnBit:
+    return x86p_jit_bit_is_callable(insn);
+  case kX86pInsnBsf:
+  case kX86pInsnBsr:
+    return x86p_jit_bit_scan_is_callable(insn);
+  case kX86pInsnCmovcc:
+    return x86p_jit_cmovcc_is_callable(insn);
+  case kX86pInsnXadd:
+  case kX86pInsnCmpxchg:
+    return x86p_jit_exchange_rmw_is_callable(insn);
+  case kX86pInsnCmpxchg8b:
+    return x86p_jit_cmpxchg8b_is_callable(insn);
+  case kX86pInsnPushad:
+  case kX86pInsnPopad:
+    return insn->operands == 0;
   case kX86pInsnSimd:
-    return simd_bits_is_emittable(insn);
+    return simd_bits_is_emittable(insn) || x86p_jit_simd_is_callable(insn);
   case kX86pInsnMov:
     return mov_is_emittable(insn);
   case kX86pInsnMovzx:
@@ -334,7 +350,7 @@ static void emit_address_parts(X86pA64Emit *e, const X86pOperand *o) {
 
 /* The linear address an ACCESS uses: the offset plus the segment base (FS/GS
    only -- see cpu.h on why the flat model is a contract). */
-static void emit_effective_address(X86pA64Emit *e, const X86pOperand *o) {
+void emit_effective_address(X86pA64Emit *e, const X86pOperand *o) {
   emit_address_parts(e, o);
   if (o->seg == (uint8_t)kX86pSegFs) {
     x86p_a64_emit_alu_w_mem(e, kA64Add, EA_REG, CPU_REG, (int32_t)offsetof(X86pCpu, fs_base));
@@ -390,7 +406,7 @@ static void emit_host_pointer(X86pA64Emit *e, const MemPlan *plan) {
 /* ---- emitting -------------------------------------------------------------
  * BlockCtx (per-block emission state) lives in jit_arm64_internal.h. */
 
-static void note_fault(BlockCtx *c, X86pA64EmitSite site) {
+void note_fault(BlockCtx *c, X86pA64EmitSite site) {
   if (c->nfaults < sizeof c->faults / sizeof c->faults[0]) {
     c->faults[c->nfaults++] = site;
     return;
@@ -401,7 +417,7 @@ static void note_fault(BlockCtx *c, X86pA64EmitSite site) {
 /* HOSTPTR_REG for the `w`-byte access at EA_REG: bounds-checked, unless the
    plan is guarded and the host faults the overrun itself. Every guest access
    goes through here. */
-static void emit_checked_host_pointer(BlockCtx *c, uint32_t insn_eip, int w) {
+void emit_checked_host_pointer(BlockCtx *c, uint32_t insn_eip, int w) {
   if (!plan_is_guarded(&c->plan, w)) {
     note_fault(c, emit_bounds_check(c->e, &c->plan, insn_eip, w));
   }
@@ -442,32 +458,6 @@ static void emit_leave(BlockCtx *c, uint32_t insn_eip) {
   x86p_a64_emit_alu_w_imm(c->e, kA64Add, EA_REG, 4u);
   x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEsp), EA_REG);
   x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEbp), kA64X0);
-}
-
-static int jit_string(X86pCpu *cpu, const X86pMem *mem, uint32_t operation, uint32_t repeat, uint32_t width) {
-  X86pInsn insn;
-
-  memset(&insn, 0, sizeof insn);
-  insn.op = (uint8_t)kX86pInsnString;
-  insn.str = (uint8_t)operation;
-  insn.rep = (uint8_t)repeat;
-  insn.str_width = (uint8_t)width;
-  return x86p_string_execute(cpu, mem, &insn, NULL) == kX86pStringOk;
-}
-
-static void emit_string(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
-  X86pA64EmitSite failed;
-
-  x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
-  x86p_a64_emit_mov_x_imm64(c->e, kA64X1, (uint64_t)(uintptr_t)c->mem);
-  x86p_a64_emit_mov_w_imm32(c->e, kA64X2, insn->str);
-  x86p_a64_emit_mov_w_imm32(c->e, kA64X3, insn->rep);
-  x86p_a64_emit_mov_w_imm32(c->e, kA64X4, insn->str_width);
-  emit_call(c->e, (void *)&jit_string);
-  x86p_a64_emit_tst_w_w(c->e, kA64X0, kA64X0);
-  x86p_a64_emit_mov_w_imm32(c->e, FAULTPC_REG, insn_eip);
-  failed = x86p_a64_emit_bcc(c->e, kA64CondEq);
-  note_fault(c, failed);
 }
 
 /* Push whatever is in X0. The one implementation of the stack store, shared
@@ -886,8 +876,46 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       last_kind = -1;
       last_w = -1;
       break;
+    case kX86pInsnBit:
+      emit_bit(&ctx, &insn, pc);
+      last_kind = -1;
+      last_w = -1;
+      break;
+    case kX86pInsnBsf:
+    case kX86pInsnBsr:
+      emit_bit_scan(&ctx, &insn, pc);
+      last_kind = -1;
+      last_w = -1;
+      break;
+    case kX86pInsnXadd:
+    case kX86pInsnCmpxchg:
+      /* x86p_alu records the ADD or CMP tuple for every outcome. */
+      emit_exchange_rmw(&ctx, &insn, pc);
+      last_kind = insn.op == (uint8_t)kX86pInsnXadd ? (int)kX86pFlagsAdd : (int)kX86pFlagsSub;
+      last_w = insn.operand[0].size;
+      break;
+    case kX86pInsnCmpxchg8b:
+      emit_cmpxchg8b(&ctx, &insn, pc);
+      last_kind = -1;
+      last_w = -1;
+      break;
+    case kX86pInsnCmovcc:
+      emit_cmovcc(&ctx, &insn, pc, last_kind, last_w);
+      break;
+    case kX86pInsnPushad:
+    case kX86pInsnPopad:
+      emit_stack_all(&ctx, insn.op, pc);
+      break;
     case kX86pInsnSimd:
-      emit_simd_bits(&ctx, &insn, pc);
+      if (simd_bits_is_emittable(&insn)) {
+        emit_simd_bits(&ctx, &insn, pc);
+      } else {
+        emit_simd_call(&ctx, &insn, pc);
+        if (x86p_simd_writes_flags((X86pSimdOp)insn.simd)) {
+          last_kind = -1;
+          last_w = -1;
+        }
+      }
       break;
     case kX86pInsnMov:
       emit_mov(&ctx, &insn, pc);

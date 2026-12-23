@@ -17,8 +17,8 @@
  *     applies, and CVTTSS2SI -- which truncates regardless of it -- is the one
  *     conversion that is right either way.
  *   - RCPPS, RCPSS, RSQRTPS and RSQRTSS come from a hardware table, so only
- *     the host's own instruction reproduces them (simd_approx.c); a host
- *     without it refuses them by name in simd.c.
+ *     an x86 host reproduces a processor's bits; simd_approx.c computes them
+ *     within the architecture's error bound elsewhere.
  *
  * MIN AND MAX ARE NOT COMMUTATIVE, and that is architectural rather than an
  * implementation detail: MINPS returns the SECOND operand when the two are

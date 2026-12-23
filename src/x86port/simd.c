@@ -15,7 +15,6 @@
  */
 #include "simd.h"
 
-#include "simd_approx.h"
 #include "simd_internal.h"
 #include "three_dnow.h"
 #include "x87.h"
@@ -221,24 +220,12 @@ static const SimdName kNames[] = {
     {kX86pSimdRsqrtss, "RSQRTSS"},
 };
 
-/*
- * The operations that are named and deliberately NOT implemented.
- *
- * A list rather than a flag on each entry, so that adding an implementation
- * means deleting a line here -- and so that the count of refusals is a thing
- * this file can report rather than a property scattered through a switch.
- */
-static int is_refused(X86pSimdOp op) {
-  return !x86p_simd_approx_available() &&
-         (op == kX86pSimdRcpps || op == kX86pSimdRcpss || op == kX86pSimdRsqrtps || op == kX86pSimdRsqrtss);
-}
-
 int x86p_simd_writes_flags(X86pSimdOp op) {
   return op == kX86pSimdComiss || op == kX86pSimdUcomiss || op == kX86pSimdComisd || op == kX86pSimdUcomisd;
 }
 
 int x86p_simd_is_implemented(X86pSimdOp op) {
-  return op >= 0 && op < kX86pSimdOpCount && !is_refused(op);
+  return op >= 0 && op < kX86pSimdOpCount;
 }
 
 const char *x86p_simd_status_name(X86pSimdStatus s) {
@@ -584,7 +571,7 @@ static X86pSimdStatus execute(Ctx *cp, const X86pInsn *insn, uint32_t *fault_add
   uint8_t imm = 0u;
 
   op = (X86pSimdOp)insn->simd;
-  if (op < 0 || op >= kX86pSimdOpCount || is_refused(op)) {
+  if (op < 0 || op >= kX86pSimdOpCount) {
     return kX86pSimdUnsupported;
   }
 

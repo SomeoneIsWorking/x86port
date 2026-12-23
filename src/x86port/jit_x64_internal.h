@@ -630,7 +630,6 @@ int plan_defers_writes(const MemPlan *plan);
 
 int simd_bits_is_emittable(const X86pInsn *insn);
 void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
-int simd_call_is_emittable(const X86pInsn *insn);
 void emit_simd_call(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 
 int x87_register_is_emittable(const X86pInsn *insn);
@@ -645,12 +644,9 @@ void emit_imul_to_register(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip,
 
 int double_shift_is_emittable(const X86pInsn *insn);
 void emit_double_shift(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
-int bit_is_emittable(const X86pInsn *insn);
 void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
-int bit_scan_is_emittable(const X86pInsn *insn);
 /* BSF and BSR: the host's own where `flags_dead`, with nothing recorded. */
 void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc, int flags_dead);
-int exchange_rmw_is_emittable(const X86pInsn *insn);
 void emit_exchange_rmw(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 void emit_cmpxchg8b(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 
