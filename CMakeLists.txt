@@ -101,6 +101,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     src/x86port/jit_arm64_integer.c
     src/x86port/jit_arm64_alu.c
     src/x86port/jit_arm64_calls.c
+    src/x86port/jit_arm64_move.c
     src/x86port/jit_arm64_branch.c
     src/x86port/jit_arm64_sse.c
     src/x86port/jit_arm64_x87_register.c

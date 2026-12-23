@@ -1,9 +1,9 @@
 /*
  * jit_arm64_x87_cache.c -- see jit_arm64_x87_cache.h.
  *
- * A slot is named by its position from the TOP the run opened at, which X23
- * holds: ST(i) is slot (delta + i) & 7, and its physical register is
- * (X23 + slot) & 7. D0-D2 and the inline forms' X registers are scratch inside
+ * A slot is named by its position from the TOP the run opened at, which stays
+ * in the unit until the run is written back: ST(i) is slot (delta + i) & 7, and
+ * its physical register is (TOP + slot) & 7. D0-D2 and the inline forms' X registers are scratch inside
  * one instruction; D8-D15 are the slots' values.
  */
 #include "jit_arm64_x87_cache.h"
@@ -21,7 +21,6 @@
 #include <string.h>
 
 #define X87B kA64X4
-#define ENTRY_TOP kA64X23
 #define FIRST_D 8u
 
 #if X86P_X87_BINARY128
@@ -112,6 +111,10 @@ static unsigned host_d(const X87RunSlot *s) {
 
 /* ---- guards --------------------------------------------------------------------- */
 
+static void load_entry_top(X86pA64Emit *e, X86pA64Reg to) {
+  x86p_a64_emit_load8_zx(e, to, CPU_REG, (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, top)));
+}
+
 static void x87_base(BlockCtx *c) {
   x86p_a64_emit_lea64(c->e, X87B, CPU_REG, (int32_t)offsetof(X86pCpu, x87));
 }
@@ -170,7 +173,7 @@ static void require_free(BlockCtx *c, X87Slow *refusals, unsigned k) {
     return;
   }
   x87_base(c);
-  x86p_a64_emit_mov_w_w(e, kA64X7, ENTRY_TOP);
+  load_entry_top(e, kA64X7);
   x86p_a64_emit_alu_w_imm(e, kA64Add, kA64X7, k);
   x86p_a64_emit_alu_w_imm(e, kA64And, kA64X7, X86P_X87_REGS - 1u);
   x86p_a64_emit_alu_x_x_lsl(e, kA64Add, kA64X7, X87B, kA64X7, 0);
@@ -489,7 +492,7 @@ static void form_sqrt(BlockCtx *c, X87Slow *r) {
 static void form_status_ax(BlockCtx *c) {
   X86pA64Emit *e = c->e;
   x86p_a64_emit_load16_zx(e, kA64X0, CPU_REG, (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, status)));
-  x86p_a64_emit_mov_w_w(e, kA64X1, ENTRY_TOP);
+  load_entry_top(e, kA64X1);
   if (c->x87_run.delta) {
     x86p_a64_emit_alu_w_imm(e, kA64Add, kA64X1, c->x87_run.delta);
   }
@@ -607,7 +610,6 @@ static int open_run(BlockCtx *c, X87Slow *refusals) {
     x87_require_double_mode(c, refusals);
     c->x87_run.mode_proven = 1;
   }
-  x86p_a64_emit_load8_zx(e, ENTRY_TOP, X87B, (int32_t)offsetof(X86pX87, top));
   return 1;
 }
 
@@ -668,7 +670,7 @@ int emit_x87_cached(BlockCtx *c, const X86pInsn *insn, uint32_t eip, uint32_t co
 }
 
 /* A form that neither names an MMX register nor empties that file, which is
-   the x87 one. A helper it calls keeps D8-D15 and X23, as every callee must. */
+   the x87 one. A helper it calls keeps D8-D15, as every callee must. */
 static int leaves_x87_alone(const X86pInsn *insn) {
   int i;
   for (i = 0; i < insn->operands; i++) {
@@ -747,7 +749,7 @@ void emit_x87_cache_flush(BlockCtx *c) {
         x87_base(c);
         based = 1;
       }
-      x86p_a64_emit_mov_w_w(e, kA64X7, ENTRY_TOP);
+      load_entry_top(e, kA64X7);
       x86p_a64_emit_alu_w_imm(e, kA64Add, kA64X7, k);
       x86p_a64_emit_alu_w_imm(e, kA64And, kA64X7, X86P_X87_REGS - 1u);
       x86p_a64_emit_alu_x_x_lsl(e, kA64Add, kA64X7, X87B, kA64X7, 0);
@@ -756,7 +758,7 @@ void emit_x87_cache_flush(BlockCtx *c) {
     }
   }
   if (c->x87_run.delta) {
-    x86p_a64_emit_mov_w_w(e, kA64X6, ENTRY_TOP);
+    load_entry_top(e, kA64X6);
     x86p_a64_emit_alu_w_imm(e, kA64Add, kA64X6, c->x87_run.delta);
     x86p_a64_emit_alu_w_imm(e, kA64And, kA64X6, X86P_X87_REGS - 1u);
     x86p_a64_emit_store8_reg(e, CPU_REG, (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, top)), kA64X6);
@@ -769,7 +771,8 @@ void emit_x87_cache_flush(BlockCtx *c) {
 /* X4 = the unit, X3 = the address of slot W3's register, X7 = X4 + its number. */
 static void locate_slot(X86pA64Emit *e) {
   x86p_a64_emit_lea64(e, X87B, CPU_REG, (int32_t)offsetof(X86pCpu, x87));
-  x86p_a64_emit_alu_w_w(e, kA64Add, kA64X3, ENTRY_TOP);
+  load_entry_top(e, kA64X7);
+  x86p_a64_emit_alu_w_w(e, kA64Add, kA64X3, kA64X7);
   x86p_a64_emit_alu_w_imm(e, kA64And, kA64X3, X86P_X87_REGS - 1u);
   x86p_a64_emit_alu_x_x_lsl(e, kA64Add, kA64X7, X87B, kA64X3, 0);
   x86p_a64_emit_alu_x_x_lsl(e, kA64Add, kA64X3, X87B, kA64X3, 4);
@@ -837,7 +840,7 @@ static void emit_exits(BlockCtx *c) {
   emit_call(e, (void *)&write_back);
   x86p_a64_emit_add_sp_imm(e, X86P_X87_REGS * 8u);
   x86p_a64_emit_mov_w_imm32(e, kA64X0, (uint32_t)kX86pJitExitBlockEnd);
-  emit_frame_return(e);
+  emit_frame_return(c);
 }
 
 void emit_x87_cache_tail(BlockCtx *c) {

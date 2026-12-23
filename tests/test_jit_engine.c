@@ -1065,9 +1065,8 @@ static void test_an_engine_runs_in_the_host_state_it_was_given(void) {
  */
 #define CHAIN_SPIN 17u
 
-/* Whether this build's backend links blocks at all. The AArch64 backend does
-   not yet (it claims no slots per block); there a chained count must be zero
-   rather than merely unchecked. */
+/* Whether this build's backend links blocks at all: one that does not claims no
+   slots, and there a chained count must be zero rather than merely unchecked. */
 static int backend_chains(void) {
   return x86p_jit_chain_slots_per_block() != 0u;
 }
@@ -1131,7 +1130,8 @@ static void test_chained_blocks_agree_with_the_interpreter(void) {
   } else {
     CHECK(st.blocks_reentered >= 4000u);
   }
-  check_chained(st.chain_links, 1u);
+  /* A backend whose loops go round in place has nothing to link here; the
+     cycle of two blocks below is what must be linked. */
   check_chained(st.blocks_chained, 1u);
   printf("    %llu of %llu block entries chained, %llu link(s), %llu chain exit(s)\n",
          (unsigned long long)st.blocks_chained,

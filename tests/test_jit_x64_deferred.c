@@ -57,15 +57,15 @@ static int g_failed;
 #define EBP_AT (LOW_AT + 0x8000u) /* MOV and SSE memory operands: [EBP - 0x80..0x7F] */
 #define STRING_AT (LOW_AT + 0x9000u)
 #define GUARD 0x10000u /* on both sides of the space */
-/* Deferred writes, side exits, loops and long blocks are the x64 backend's.
-   Another backend runs the same straight-line programs, cut to its block
-   length, against the interpreter, and nothing that measures those. */
+/* Deferred writes and their measurements are the x64 backend's. The ARM64 one
+   keeps the registers in host registers throughout, and runs the same programs,
+   side exits and loops against the interpreter, cut to its block length. */
 #if defined(__x86_64__) || defined(_M_X64)
 #define X64_BACKEND 1
 #define MAX_PROGRAM_INSNS 200u
 #else
 #define X64_BACKEND 0
-#define MAX_PROGRAM_INSNS 60u
+#define MAX_PROGRAM_INSNS 124u
 #endif
 
 static uint8_t *g_space;
@@ -618,7 +618,7 @@ static void test_deferred_writes_match_the_interpreter(void) {
     for (uint32_t i = 0; i < LOW_BYTES; i++) {
       g_space[LOW_AT + i] = (uint8_t)next(&s);
     }
-    const int chained = X64_BACKEND && chain && (round >> 1 & 1u);
+    const int chained = chain && (round >> 1 & 1u);
     g_side_exits = chained ? 6u : 0u;
     const unsigned insns = program(&s, round);
     mem.edge_guard = round & 1u ? GUARD : 0u;
@@ -679,7 +679,7 @@ static void test_deferred_writes_match_the_interpreter(void) {
   CHECK(!X64_BACKEND || deferred > 4000u);
   CHECK(retried == 0u);
   printf("    %u program(s) left through a side exit\n", taken);
-  CHECK(!X64_BACKEND || taken > 200u);
+  CHECK(taken > 200u);
   x86p_jit_chain_destroy(chain);
   jit_x64_harness_code_free(code, 65536);
 }
@@ -881,6 +881,8 @@ static void test_an_edge_guard_folds_displacements(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
+#endif /* X64_BACKEND */
+
 /* A buffer with room for one instruction and no more holds a loop's block,
    which then only does not go round in place. */
 static void test_a_loop_fits_a_minimal_buffer(void) {
@@ -1035,8 +1037,6 @@ static void test_loops_match_the_interpreter(void) {
   jit_x64_harness_code_free(code, 65536);
 }
 
-#endif /* X64_BACKEND */
-
 int main(void) {
   const size_t span = (size_t)UINT32_MAX + 1u + 2u * GUARD;
   void *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -1064,11 +1064,11 @@ int main(void) {
   test_a_branch_after_its_compare_reads_no_record();
   printf("test_an_edge_guard_folds_displacements\n");
   test_an_edge_guard_folds_displacements();
+#endif
   printf("test_a_loop_fits_a_minimal_buffer\n");
   test_a_loop_fits_a_minimal_buffer();
   printf("test_loops_match_the_interpreter\n");
   test_loops_match_the_interpreter();
-#endif
   munmap(space, span);
   printf("%d check(s), %d failure(s)\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

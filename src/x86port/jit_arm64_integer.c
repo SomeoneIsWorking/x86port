@@ -67,10 +67,26 @@ int inline_alu_shape(uint8_t alu, X86pA64Alu *host, X86pFlagKind *kind, int *wri
 _Static_assert(offsetof(X86pFlags, b) == offsetof(X86pFlags, a) + 4u, "a and b form one pair store");
 _Static_assert(offsetof(X86pFlags, w) == offsetof(X86pFlags, kind) + 1u, "kind and w form one halfword");
 
+static void store_flags(X86pA64Emit *e, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, int kind, int w) {
+  x86p_a64_emit_store_pair32(e, CPU_REG, FLAG_A, a, b);
+  x86p_a64_emit_store32(e, CPU_REG, FLAG_R, r);
+  x86p_a64_emit_store16_imm(e, CPU_REG, FLAG_KIND, (uint16_t)((unsigned)kind | ((unsigned)w << 8)));
+}
+
+void emit_sunk_flags(BlockCtx *c) {
+  const X86pA64SunkFlags *f = &c->sunk;
+  if (f->on) {
+    store_flags(c->e, f->a, f->b, f->r, f->kind, f->w);
+    c->sunk.on = 0;
+  }
+}
+
 void emit_record_flags(BlockCtx *c, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, int kind, int w) {
-  x86p_a64_emit_store_pair32(c->e, CPU_REG, FLAG_A, a, b);
-  x86p_a64_emit_store32(c->e, CPU_REG, FLAG_R, r);
-  x86p_a64_emit_store16_imm(c->e, CPU_REG, FLAG_KIND, (uint16_t)((unsigned)kind | ((unsigned)w << 8)));
+  if (c->sink_flags) {
+    c->sunk = (X86pA64SunkFlags){1, a, b, r, kind, w};
+  } else {
+    store_flags(c->e, a, b, r, kind, w);
+  }
   c->flag_regs_out.a = (int)a;
   c->flag_regs_out.b = (int)b;
   c->flag_regs_out.r = (int)r;
@@ -140,100 +156,107 @@ static uint32_t width_mask(int w) {
   return (w == 1) ? 0xFFu : ((w == 2) ? 0xFFFFu : 0xFFFFFFFFu);
 }
 
-/* The non-memory side of an ALU operand, at width `w`. */
-static void emit_read_alu_src(BlockCtx *c, X86pA64Reg dst, const X86pOperand *o, int w) {
-  if (o->kind == kX86pOperandImm) {
-    x86p_a64_emit_mov_w_imm32(c->e, dst, o->imm & width_mask(w));
+/* dst = a <host> b, or a <host> imm when there is no `b` in a register. */
+static void emit_alu_result(X86pA64Emit *e, X86pA64Alu host, X86pA64Reg dst, X86pA64Reg a, X86pA64Reg b, uint32_t imm) {
+  if (b != kA64RegCount) {
+    x86p_a64_emit_alu_w_w_w(e, host, dst, a, b);
     return;
   }
-  emit_load_w(c->e, dst, CPU_REG, reg_off_w(o->reg, w), w);
+  if (host == kA64Add || host == kA64Sub ? x86p_a64_emit_add_sub_w_imm(e, host == kA64Sub, dst, a, imm)
+                                         : x86p_a64_emit_logic_w_imm(e, host, dst, a, imm)) {
+    return;
+  }
+  x86p_a64_emit_mov_w_imm32(e, kA64X1, imm);
+  x86p_a64_emit_alu_w_w_w(e, host, dst, a, kA64X1);
 }
 
 /*
  * The inlined ALU form: native host arithmetic plus the lazy tuple written
- * directly, with no call at all -- see jit_x64.c's emit_alu_inline for the
- * ordering rationale (carry-in computed before the memory operand's bounds
- * check, stored only after). X0/X1 hold the two operand values (a, b); X2
- * holds the native result -- all three inside the X0..X7 pool, which no role
- * register ever occupies.
+ * directly, with no call at all. A dword register operand is read in its own
+ * host register; X0 and X1 hold any other, and X2 a result that cannot go
+ * straight to its destination.
+ *
+ * A binary ALU operation records Add, Sub or Logic, and
+ * x86p_flags_carry_in_is_live says none of those ever reads carry_in again,
+ * so none is derived or stored; only INC and DEC below pay for it.
  */
 void emit_alu_inline(BlockCtx *c,
                      const X86pInsn *insn,
                      X86pA64Alu host,
                      X86pFlagKind kind,
                      int writes_dest,
-                     int last_kind,
                      int flags_dead,
                      uint32_t insn_eip) {
+  X86pA64Emit *e = c->e;
   const X86pOperand *dst = &insn->operand[0];
   const X86pOperand *src = &insn->operand[1];
   const int w = dst->size;
+  const int mem_dst = dst->kind == kX86pOperandMem;
+  const uint32_t imm = src->imm & width_mask(w);
+  /* A dword register destination, which a dead tuple lets the result reach
+     directly. */
+  const int to_reg = writes_dest && !mem_dst && w == 4;
+  X86pA64Reg a = kA64X0;
+  X86pA64Reg b = kA64X1;
+  X86pA64Reg r = to_reg && flags_dead ? guest_reg(dst->reg) : kA64X2;
 
-  /*
-   * A binary ALU operation records Add, Sub or Logic, and
-   * x86p_flags_carry_in_is_live says none of those ever reads carry_in again.
-   * So the derivation AND the store are dead here -- only the unary INC/DEC
-   * path below, which records a kind that does preserve CF, still pays for
-   * them. Measured on the arm64 Android build, the derivation's
-   * unknown-predecessor arm alone (one call to x86p_flag_cf per block, paid on
-   * every entry to that block) was 5.07% of the port library's samples.
-   */
-  const int carry_live = x86p_flags_carry_in_is_live(kind);
-  /* With the tuple dead, an ADD or SUB immediate never needs `b` in a
-     register: the host instruction can take it directly. */
-  const int fold_imm = flags_dead && src->kind == kX86pOperandImm && (host == kA64Add || host == kA64Sub);
-
-  if (!flags_dead && carry_live) {
-    c->flag_helper_calls += (unsigned)emit_compute_carry_in(c->e, last_kind);
-  }
-
-  if (dst->kind == kX86pOperandMem) {
+  if (mem_dst && writes_dest) {
     emit_mem_prepare_w(c, dst, insn_eip, w);
-    if (!flags_dead && carry_live) {
-      x86p_a64_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
-    }
-    emit_load_w(c->e, kA64X0, HOSTPTR_REG, 0, w);
-    if (!fold_imm) {
-      emit_read_alu_src(c, kA64X1, src, w);
-    }
-  } else if (src->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, src, insn_eip, w);
-    if (!flags_dead && carry_live) {
-      x86p_a64_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
-    }
-    emit_load_w(c->e, kA64X0, CPU_REG, reg_off_w(dst->reg, w), w);
-    emit_load_w(c->e, kA64X1, HOSTPTR_REG, 0, w);
+    emit_load_w(e, a, HOSTPTR_REG, 0, w);
+  } else if (mem_dst) {
+    emit_guest_load(c, a, dst, insn_eip, w);
+  }
+  if (src->kind == kX86pOperandMem) {
+    emit_guest_load(c, b, src, insn_eip, w);
+  } else if (src->kind == kX86pOperandReg) {
+    b = emit_reg_value(e, src, w, kA64X1);
+  } else if (flags_dead) {
+    b = kA64RegCount;
+  } else if (imm == 0u) {
+    b = (X86pA64Reg)31; /* WZR in every place `b` is read */
   } else {
-    if (!flags_dead && carry_live) {
-      x86p_a64_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
-    }
-    emit_load_w(c->e, kA64X0, CPU_REG, reg_off_w(dst->reg, w), w);
-    if (!fold_imm) {
-      emit_read_alu_src(c, kA64X1, src, w);
+    x86p_a64_emit_mov_w_imm32(e, b, imm);
+  }
+  if (!mem_dst) {
+    a = emit_reg_value(e, dst, w, kA64X0);
+    if (to_reg && !flags_dead && (kind != kX86pFlagsLogic || c->sink_flags)) {
+      /* The tuple is read after the result replaces the operand. */
+      x86p_a64_emit_mov_w_w(e, kA64X0, a);
+      b = b == a ? kA64X0 : b;
+      a = kA64X0;
     }
   }
 
-  /* r */
-  if (!fold_imm || !x86p_a64_emit_add_sub_w_imm(c->e, host == kA64Sub, kA64X2, kA64X0, src->imm & width_mask(w))) {
-    if (fold_imm) {
-      emit_read_alu_src(c, kA64X1, src, w);
+  if (a == b && (host == kA64Sub || host == kA64Eor)) {
+    x86p_a64_emit_mov_w_imm32(e, r, 0u);
+  } else if (a == b && flags_dead == 0 && w == 4 && !to_reg && (host == kA64And || host == kA64Orr)) {
+    r = a; /* TEST reg, reg */
+  } else {
+    emit_alu_result(e, host, r, a, b, imm);
+    if (w != 4) {
+      x86p_a64_emit_alu_w_imm(e, kA64And, r, width_mask(w));
     }
-    x86p_a64_emit_alu_w_w_w(c->e, host, kA64X2, kA64X0, kA64X1);
-  }
-  if (w != 4) {
-    x86p_a64_emit_alu_w_imm(c->e, kA64And, kA64X2, width_mask(w));
   }
 
   if (!flags_dead) {
-    emit_record_flags(c, kA64X0, kA64X1, kA64X2, kind, w);
+    emit_record_flags(c, a, b, r, kind, w);
   }
-
-  if (writes_dest) {
-    if (dst->kind == kX86pOperandMem) {
-      emit_store_w(c->e, HOSTPTR_REG, 0, kA64X2, w);
-    } else {
-      emit_store_w(c->e, CPU_REG, reg_off_w(dst->reg, w), kA64X2, w);
-    }
+  if (!writes_dest) {
+    return;
+  }
+  if (mem_dst) {
+    emit_store_w(e, HOSTPTR_REG, 0, r, w);
+    return;
+  }
+  if (r == guest_reg(dst->reg)) {
+    emit_wrote_reg(e, dst->reg);
+    return;
+  }
+  emit_store_w(e, CPU_REG, reg_off_w(dst->reg, w), r, w);
+  if (w == 4 && kind == kX86pFlagsLogic && !c->sink_flags) {
+    /* The operands' registers may be the one just written. */
+    c->flag_regs_out.a = X86P_A64_FLAG_IN_MEMORY;
+    c->flag_regs_out.b = X86P_A64_FLAG_IN_MEMORY;
   }
 }
 
@@ -270,12 +293,32 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
   const X86pFlagKind kind = op == kA64Lsl ? kX86pFlagsShl : op == kA64Lsr ? kX86pFlagsShr : kX86pFlagsSar;
   X86pA64EmitSite zero = {0};
 
+  if (by_cl) {
+    c->sink_flags = 0; /* recorded on one of two paths */
+  }
+
   if (dst->kind == kX86pOperandMem) {
     /* Even at a zero count: the access still happens, and faults. */
     emit_mem_prepare_w(c, dst, insn_eip, w);
   }
   if (!by_cl && count == 0u) {
     return SHIFT_FLAGS_UNCHANGED;
+  }
+  if (flags_dead && w == 4 && dst->kind == kX86pOperandReg) {
+    /* The host takes a register count modulo 32 too, and a count of zero
+       leaves the value: nothing to test. */
+    const X86pA64Reg reg = guest_reg(dst->reg);
+    if (by_cl) {
+      x86p_a64_emit_shift_w_w(e, op, reg, reg, guest_reg(kX86pEcx));
+    } else if (op == kA64Lsl) {
+      x86p_a64_emit_shl_w_imm(e, reg, (uint8_t)count);
+    } else if (op == kA64Lsr) {
+      x86p_a64_emit_lsr_w_imm(e, reg, (uint8_t)count);
+    } else {
+      x86p_a64_emit_sar_w_imm(e, reg, (uint8_t)count);
+    }
+    emit_wrote_reg(e, dst->reg);
+    return by_cl ? SHIFT_FLAGS_UNKNOWN : (int)kind;
   }
   if (dst->kind == kX86pOperandMem) {
     emit_load_w(e, kA64X0, HOSTPTR_REG, 0, w);
@@ -319,22 +362,18 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
 }
 
 void emit_cdq(X86pA64Emit *e) {
-  x86p_a64_emit_load32(e, kA64X0, CPU_REG, reg_off(kX86pEax));
-  x86p_a64_emit_sar_w_imm(e, kA64X0, 31u);
-  x86p_a64_emit_store32(e, CPU_REG, reg_off(kX86pEdx), kA64X0);
+  x86p_a64_emit_sbfx_w(e, guest_reg(kX86pEdx), guest_reg(kX86pEax), 31u, 1u);
+  emit_wrote_reg(e, kX86pEdx);
 }
 
 void emit_cwde(X86pA64Emit *e) {
-  x86p_a64_emit_load32(e, kA64X0, CPU_REG, reg_off(kX86pEax));
-  x86p_a64_emit_shl_w_imm(e, kA64X0, 16u);
-  x86p_a64_emit_sar_w_imm(e, kA64X0, 16u);
-  x86p_a64_emit_store32(e, CPU_REG, reg_off(kX86pEax), kA64X0);
+  x86p_a64_emit_sbfx_w(e, guest_reg(kX86pEax), guest_reg(kX86pEax), 0u, 16u);
+  emit_wrote_reg(e, kX86pEax);
 }
 
 void emit_bswap(X86pA64Emit *e, int reg) {
-  x86p_a64_emit_load32(e, kA64X0, CPU_REG, reg_off(reg));
-  x86p_a64_emit_rev_w(e, kA64X0);
-  x86p_a64_emit_store32(e, CPU_REG, reg_off(reg), kA64X0);
+  x86p_a64_emit_rev_w(e, guest_reg(reg));
+  emit_wrote_reg(e, reg);
 }
 
 /* This helper owns only one already-decoded operation's value semantics --
@@ -359,14 +398,13 @@ void emit_div32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int signed
   X86pA64EmitSite failed;
 
   if (divisor->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, divisor, insn_eip, 4);
-    x86p_a64_emit_load32(c->e, kA64X1, HOSTPTR_REG, 0);
+    emit_guest_load(c, kA64X1, divisor, insn_eip, 4);
   } else {
     x86p_a64_emit_load32(c->e, kA64X1, CPU_REG, reg_off(divisor->reg));
   }
   x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X2, (uint32_t)signed_divide);
-  emit_call(c->e, (void *)&jit_div32);
+  emit_cpu_call(c->e, (void *)&jit_div32);
   x86p_a64_emit_tst_w_w(c->e, kA64X0, kA64X0);
   x86p_a64_emit_mov_w_imm32(c->e, FAULTPC_REG, insn_eip);
   failed = x86p_a64_emit_bcc(c->e, kA64CondEq);
@@ -385,25 +423,30 @@ void emit_imul_to_register(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip,
   const X86pA64Reg source_arg = insn->operands == 2 ? kA64X2 : kA64X1;
 
   if (flags_dead) {
+    X86pA64Reg a = kA64X1;
+    X86pA64Reg b = kA64X2;
     if (source->kind == kX86pOperandMem) {
-      emit_mem_prepare_w(c, source, insn_eip, width);
-      emit_load_w(c->e, kA64X1, HOSTPTR_REG, 0, width);
+      emit_guest_load(c, kA64X1, source, insn_eip, width);
     } else {
-      emit_load_w(c->e, kA64X1, CPU_REG, reg_off_w(source->reg, width), width);
+      a = emit_reg_value(c->e, source, width, kA64X1);
     }
     if (insn->operands == 2) {
-      emit_load_w(c->e, kA64X2, CPU_REG, reg_off_w(destination->reg, width), width);
+      b = emit_reg_value(c->e, destination, width, kA64X2);
     } else {
       x86p_a64_emit_mov_w_imm32(c->e, kA64X2, insn->operand[2].imm);
     }
-    x86p_a64_emit_mul_w(c->e, kA64X0, kA64X1, kA64X2);
+    if (width == 4) {
+      x86p_a64_emit_mul_w(c->e, guest_reg(destination->reg), a, b);
+      emit_wrote_reg(c->e, destination->reg);
+      return;
+    }
+    x86p_a64_emit_mul_w(c->e, kA64X0, a, b);
     emit_store_w(c->e, CPU_REG, reg_off_w(destination->reg, width), kA64X0, width);
     return;
   }
 
   if (source->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, source, insn_eip, width);
-    emit_load_w(c->e, source_arg, HOSTPTR_REG, 0, width);
+    emit_guest_load(c, source_arg, source, insn_eip, width);
   } else {
     emit_load_w(c->e, source_arg, CPU_REG, reg_off_w(source->reg, width), width);
   }
@@ -415,7 +458,7 @@ void emit_imul_to_register(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip,
   x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X3, (uint32_t)destination->reg);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X4, (uint32_t)width);
-  emit_call(c->e, (void *)&x86p_imul_to_register);
+  emit_cpu_call(c->e, (void *)&x86p_imul_to_register);
 }
 
 /* INC, DEC, NEG and NOT -- see jit_x64.c's emit_alu_unary_inline for the CF
@@ -426,6 +469,21 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
   const int is_mem = (o->kind == kX86pOperandMem);
   X86pFlagKind kind;
 
+  if (!is_mem && w == 4 && (flags_dead || insn->alu == (uint8_t)kX86pAluNot)) {
+    const X86pA64Reg reg = guest_reg(o->reg);
+    int recorded = -1;
+    if (insn->alu == (uint8_t)kX86pAluNot) {
+      x86p_a64_emit_alu_w_imm(c->e, kA64Eor, reg, 0xFFFFFFFFu);
+    } else if (insn->alu == (uint8_t)kX86pAluNeg) {
+      x86p_a64_emit_alu_w_w_w(c->e, kA64Sub, reg, (X86pA64Reg)31, reg); /* Rn = 31 is WZR */
+      recorded = (int)kX86pFlagsSub;
+    } else {
+      recorded = insn->alu == (uint8_t)kX86pAluInc ? (int)kX86pFlagsInc : (int)kX86pFlagsDec;
+      x86p_a64_emit_alu_w_imm(c->e, recorded == (int)kX86pFlagsInc ? kA64Add : kA64Sub, reg, 1u);
+    }
+    emit_wrote_reg(c->e, o->reg);
+    return recorded;
+  }
   if (insn->alu == (uint8_t)kX86pAluNot) {
     if (is_mem) {
       emit_mem_prepare_w(c, o, insn_eip, w);

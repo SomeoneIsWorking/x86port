@@ -11,6 +11,10 @@
  * helper call, so a form that fell back to the SIMD helper is a failure here
  * though its result would be right. Random runs of the forms then share
  * registers through the XMM cache.
+ *
+ * All of it runs over a small mapping, where every write reaches X86pCpu at
+ * once, and over a guarded whole-space one, where writes wait for the block's
+ * end; and on ARM64 with the host's x86-compatible arithmetic and without it.
  */
 #include "cpu.h"
 #include "exec.h"
@@ -20,12 +24,32 @@
 #include <stdio.h>
 #include <string.h>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+#if defined(__aarch64__)
+#include "jit_arm64_internal.h"
+#endif
+
 static int g_checks;
 static int g_failed;
 
 #define CODE_AT GUEST_BASE
 #define DATA_AT (GUEST_BASE + 0x800u)
 #define CODE_CAP 65536u
+
+static int g_whole_space;
+
+static X86pMem guest_mem(uint8_t *guest) {
+  X86pMem mem = jit_x64_harness_mem(guest);
+  if (g_whole_space) {
+    mem.host = guest - GUEST_BASE;
+    mem.lo = 0u;
+    mem.size = UINT32_MAX;
+    mem.guard_above = 0x10000u;
+  }
+  return mem;
+}
 
 typedef enum Dest { kDestXmm, kDestGpr, kDestStore } Dest;
 
@@ -243,14 +267,15 @@ static uint32_t put_insn(uint8_t *p, const Form *f, unsigned reg, int rm, uint8_
 }
 
 #if defined(__aarch64__)
-/* A BLR ahead of the block's first RET. What follows that is the cold tail,
-   where the helper calls for NaN results belong. */
+/* A BLR ahead of the block's first unconditional branch, which goes to its
+   shared return. What follows that is the cold tail, where the helper calls
+   for NaN results belong. */
 static int calls_a_helper(const X86pJitBlock *blk) {
   const uint8_t *b = (const uint8_t *)blk->entry;
   for (size_t i = 0; i + 4u <= blk->host_bytes; i += 4u) {
     uint32_t word;
     memcpy(&word, b + i, sizeof word);
-    if (word == 0xD65F03C0u) {
+    if ((word & 0xFC000000u) == 0x14000000u) {
       return 0;
     }
     if ((word & 0xFFFFFC1Fu) == 0xD63F0000u) {
@@ -282,7 +307,7 @@ static int calls_a_helper(const X86pJitBlock *blk) {
 /* Run the `insns` instructions of `len` bytes at CODE_AT in both engines. */
 static void
 compare(uint8_t *guest, void *code, uint32_t len, unsigned insns, int inline_only, uint64_t *s, const char *what) {
-  const X86pMem mem = jit_x64_harness_mem(guest);
+  const X86pMem mem = guest_mem(guest);
   static uint8_t before[GUEST_SIZE];
   static uint8_t interp[GUEST_SIZE];
   X86pCpu ci;
@@ -311,6 +336,17 @@ compare(uint8_t *guest, void *code, uint32_t len, unsigned insns, int inline_onl
   memcpy(interp, guest, GUEST_SIZE);
   memcpy(guest, before, GUEST_SIZE);
   const X86pJitExit got = x86p_jit_enter(&blk, &cj);
+#if defined(__aarch64__)
+  {
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    g_checks++;
+    if (fpcr != 0u) {
+      g_failed++;
+      printf("    FAIL %s: returned with FPCR %llX\n", what, (unsigned long long)fpcr);
+    }
+  }
+#endif
   g_checks++;
   if (st != kX86pStepOk || got != kX86pJitExitUnsupported || ci.eip != cj.eip ||
       memcmp(ci.reg, cj.reg, sizeof ci.reg) != 0 || x86p_eflags(&ci.flags) != x86p_eflags(&cj.flags) ||
@@ -409,6 +445,45 @@ static void test_a_condition_after_a_compare(uint8_t *guest, void *code) {
   }
 }
 
+/* A long block of arithmetic, each form with its way out for a NaN: what those
+   add to the block's tail stays inside what was reserved for them. */
+static void test_a_block_of_arithmetic_fits_its_tail(uint8_t *guest, void *code) {
+  enum { kCount = 120 };
+  uint64_t s = 0x7A11ull;
+  uint32_t n = 0;
+  for (unsigned i = 0; i < kCount; i++) {
+    const uint8_t bytes[3] = {0x0Fu, i & 1u ? 0x59u : 0x58u, (uint8_t)(0xC0u | (i % 8u) << 3 | (i / 8u) % 8u)};
+    memcpy(guest + n, bytes, sizeof bytes);
+    n += (uint32_t)sizeof bytes;
+  }
+  compare(guest, code, n, kCount, 1, &s, "ADDPS and MULPS in a long block");
+}
+
+static void test_everything(uint8_t *guest, void *code) {
+  printf("test_each_form_is_the_host_instruction (%u forms)\n", (unsigned)FORM_COUNT);
+  test_each_form_is_the_host_instruction(guest, code);
+  printf("test_runs_share_the_xmm_cache\n");
+  test_runs_share_the_xmm_cache(guest, code);
+  printf("test_a_condition_after_a_compare\n");
+  test_a_condition_after_a_compare(guest, code);
+  printf("test_a_block_of_arithmetic_fits_its_tail\n");
+  test_a_block_of_arithmetic_fits_its_tail(guest, code);
+}
+
+/* With each kind of host arithmetic there is. */
+static void test_the_mapping(uint8_t *guest, void *code, const char *mapping) {
+  printf("%s\n", mapping);
+  test_everything(guest, code);
+#if defined(__aarch64__)
+  if (x86p_a64_x86_math_available()) {
+    printf("%s, with the host's x86 arithmetic\n", mapping);
+    x86p_a64_use_x86_math(kA64MathAlways);
+    test_everything(guest, code);
+    x86p_a64_use_x86_math(kA64MathInLoops);
+  }
+#endif
+}
+
 int main(void) {
   uint8_t *guest = jit_x64_harness_guest_init();
   void *code = jit_x64_harness_code_alloc(CODE_CAP);
@@ -416,12 +491,20 @@ int main(void) {
     printf("SKIP: no executable memory on this host\n");
     return 77;
   }
-  printf("test_each_form_is_the_host_instruction (%u forms)\n", (unsigned)FORM_COUNT);
-  test_each_form_is_the_host_instruction(guest, code);
-  printf("test_runs_share_the_xmm_cache\n");
-  test_runs_share_the_xmm_cache(guest, code);
-  printf("test_a_condition_after_a_compare\n");
-  test_a_condition_after_a_compare(guest, code);
+  test_the_mapping(guest, code, "a small mapping");
+#if !defined(_WIN32)
+  {
+    const size_t guard = 0x10000u;
+    const size_t span = (size_t)UINT32_MAX + 1u + 2u * guard;
+    uint8_t *space = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (space == MAP_FAILED || mprotect(space + guard + GUEST_BASE, GUEST_SIZE, PROT_READ | PROT_WRITE) != 0) {
+      printf("no 4 GB reservation on this host: the whole-space mapping is not tested\n");
+    } else {
+      g_whole_space = 1;
+      test_the_mapping(space + guard + GUEST_BASE, code, "a guarded whole-space mapping");
+    }
+  }
+#endif
   jit_x64_harness_code_free(code, CODE_CAP);
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

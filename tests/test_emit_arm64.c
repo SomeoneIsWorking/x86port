@@ -20,6 +20,7 @@
  * history slipped through a purely visual review.
  */
 #include "emit_arm64.h"
+#include "emit_arm64_vector.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1039,6 +1040,111 @@ static void test_overflow_is_sticky_and_never_writes_past_the_end(void) {
   }
 }
 
+/* ---- the register window, and the forms the guest's registers use ------------
+ * The words are llvm-mc's for the text beside them. */
+static void open_test_window(X86pA64Emit *e, uint8_t *buf, size_t cap, int through) {
+  static const X86pA64Reg host[8] = {kA64X20, kA64X21, kA64X23, kA64X24, kA64X25, kA64X26, kA64X27, kA64X28};
+  x86p_a64_emit_init(e, buf, cap);
+  e->window.on = 1;
+  e->window.through = through;
+  e->window.base = kA64X19;
+  e->window.disp = 0;
+  memcpy(e->window.host, host, sizeof host);
+}
+
+static void check_words(const char *text, const X86pA64Emit *e, const uint32_t *want, size_t count) {
+  g_checks++;
+  if (!x86p_a64_emit_ok(e) || e->len != count * 4u || memcmp(e->buf, want, count * 4u) != 0) {
+    g_failed++;
+    printf("    FAIL %s: %zu byte(s), the first %08X, not %08X\n", text, e->len, last_word(e), want[0]);
+  }
+}
+
+static void test_register_window_forms_match_the_assembler(void) {
+#define ONE(text, call, word)                                                                                          \
+  do {                                                                                                                 \
+    const uint32_t want = (word);                                                                                      \
+    uint8_t buf[16];                                                                                                   \
+    X86pA64Emit e;                                                                                                     \
+    open_test_window(&e, buf, sizeof buf, 0);                                                                          \
+    (void)(call);                                                                                                      \
+    check_words(text, &e, &want, 1u);                                                                                  \
+  } while (0)
+  ONE("ldrb w0, [x22, w10, uxtw]", x86p_a64_emit_load_at(&e, 1, kA64X0, kA64X22, kA64X10), 0x386A4AC0u);
+  ONE("strb w23, [x22, w21, uxtw]", x86p_a64_emit_store_at(&e, 1, kA64X22, kA64X21, kA64X23), 0x38354AD7u);
+  ONE("ldrh w0, [x22, w10, uxtw]", x86p_a64_emit_load_at(&e, 2, kA64X0, kA64X22, kA64X10), 0x786A4AC0u);
+  ONE("strh w23, [x22, w21, uxtw]", x86p_a64_emit_store_at(&e, 2, kA64X22, kA64X21, kA64X23), 0x78354AD7u);
+  ONE("ldr w0, [x22, w10, uxtw]", x86p_a64_emit_load_at(&e, 4, kA64X0, kA64X22, kA64X10), 0xB86A4AC0u);
+  ONE("str w23, [x22, w21, uxtw]", x86p_a64_emit_store_at(&e, 4, kA64X22, kA64X21, kA64X23), 0xB8354AD7u);
+  ONE("str wzr, [x22, w10, uxtw]", x86p_a64_emit_store_at(&e, 4, kA64X22, kA64X10, (X86pA64Reg)31), 0xB82A4ADFu);
+  ONE("and w20, w21, #0x1", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0x00000001u), 0x120002B4u);
+  ONE("orr w20, w21, #0xff", x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X20, kA64X21, 0x000000FFu), 0x32001EB4u);
+  ONE("eor w20, w21, #0xffff", x86p_a64_emit_logic_w_imm(&e, kA64Eor, kA64X20, kA64X21, 0x0000FFFFu), 0x52003EB4u);
+  ONE("and w20, w21, #0x80000000", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0x80000000u), 0x120102B4u);
+  ONE("orr w20, w21, #0xfffffffe", x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X20, kA64X21, 0xFFFFFFFEu), 0x321F7AB4u);
+  ONE("eor w20, w21, #0xf000000f", x86p_a64_emit_logic_w_imm(&e, kA64Eor, kA64X20, kA64X21, 0xF000000Fu), 0x52041EB4u);
+  ONE("and w20, w21, #0xff0", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0x00000FF0u), 0x121C1EB4u);
+  ONE("orr w20, w21, #0x55555555", x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X20, kA64X21, 0x55555555u), 0x3200F2B4u);
+  ONE("eor w20, w21, #0x33333333", x86p_a64_emit_logic_w_imm(&e, kA64Eor, kA64X20, kA64X21, 0x33333333u), 0x5200E6B4u);
+  ONE("and w20, w21, #0x81818181", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0x81818181u), 0x1201C6B4u);
+  ONE("orr w20, w21, #0xff00ff", x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X20, kA64X21, 0x00FF00FFu), 0x32009EB4u);
+  ONE("eor w20, w21, #0x7fffffff", x86p_a64_emit_logic_w_imm(&e, kA64Eor, kA64X20, kA64X21, 0x7FFFFFFFu), 0x52007AB4u);
+  ONE("and w20, w21, #0xffff0000", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0xFFFF0000u), 0x12103EB4u);
+  ONE("orr w20, w21, #0xffffff00", x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X20, kA64X21, 0xFFFFFF00u), 0x32185EB4u);
+  ONE("eor w20, w21, #0xc0000001", x86p_a64_emit_logic_w_imm(&e, kA64Eor, kA64X20, kA64X21, 0xC0000001u), 0x52020AB4u);
+  ONE("and w20, w21, #0xe7e7e7e7", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0xE7E7E7E7u), 0x1203D6B4u);
+  ONE("sbfx w1, w20, #8, #8", x86p_a64_emit_sbfx_w(&e, kA64X1, kA64X20, 8u, 8u), 0x13083E81u);
+  ONE("sbfx w23, w20, #31, #1", x86p_a64_emit_sbfx_w(&e, kA64X23, kA64X20, 31u, 1u), 0x131F7E97u);
+  ONE("mov w0, w21", x86p_a64_emit_load32(&e, kA64X0, kA64X19, 4), 0x2A1503E0u);
+  ONE("mov w28, w3", x86p_a64_emit_store32(&e, kA64X19, 28, kA64X3), 0x2A0303FCu);
+  ONE("ubfx w1, w20, #8, #8", x86p_a64_emit_load8_zx(&e, kA64X1, kA64X19, 1), 0x53083E81u);
+  ONE("ubfx w1, w23, #0, #16", x86p_a64_emit_load16_zx(&e, kA64X1, kA64X19, 8), 0x53003EE1u);
+  ONE("bfi w20, w0, #8, #8", x86p_a64_emit_store8_reg(&e, kA64X19, 1, kA64X0), 0x33181C14u);
+  ONE("bfi w20, w0, #0, #16", x86p_a64_emit_store16_reg(&e, kA64X19, 0, kA64X0), 0x33003C14u);
+  ONE("mov w24, #7", x86p_a64_emit_store32_imm(&e, kA64X19, 12, 7u), 0x528000F8u);
+  ONE("ldr w0, [x19, #32]", x86p_a64_emit_load32(&e, kA64X0, kA64X19, 32), 0xB9402260u);
+  ONE("ldr w0, [x11, #4]", x86p_a64_emit_load32(&e, kA64X0, kA64X11, 4), 0xB9400560u);
+  ONE("fmov s1, w20", x86p_a64_emit_load_v(&e, 4u, 1u, kA64X19, 0), 0x1E270281u);
+  ONE("fmov w28, s2", x86p_a64_emit_store_v(&e, 4u, kA64X19, 28, 2u), 0x1E26005Cu);
+#undef ONE
+}
+
+/* Writes that go through reach memory from the host register; storing and
+   loading the window moves all eight; and an access that is no one register's
+   field is refused, never sent to memory that is out of date. */
+static void test_register_window_memory(void) {
+  static const uint32_t through[] = {0x2A0003F5u, 0xB9000675u, 0x33001C15u, 0xB9000675u};
+  static const uint32_t all[] = {
+      0x29005674u, 0x29016277u, 0x29026A79u, 0x2903727Bu, 0x29405674u, 0x29416277u, 0x29426A79u, 0x2943727Bu};
+  uint8_t buf[64];
+  X86pA64Emit e;
+
+  open_test_window(&e, buf, sizeof buf, 1);
+  x86p_a64_emit_store32(&e, kA64X19, 4, kA64X0);
+  x86p_a64_emit_store8_reg(&e, kA64X19, 4, kA64X0);
+  check_words("writes through", &e, through, 4u);
+
+  open_test_window(&e, buf, sizeof buf, 0);
+  x86p_a64_emit_window_store(&e);
+  x86p_a64_emit_window_load(&e);
+  check_words("the whole window", &e, all, 8u);
+
+  open_test_window(&e, buf, sizeof buf, 0);
+  x86p_a64_emit_load64(&e, kA64X0, kA64X19, 0);
+  CHECK(!x86p_a64_emit_ok(&e));
+  open_test_window(&e, buf, sizeof buf, 0);
+  x86p_a64_emit_store_v(&e, 16u, kA64X19, 16, 0u);
+  CHECK(!x86p_a64_emit_ok(&e));
+
+  /* No bitmask encodes these: nothing is emitted and the caller is told. */
+  x86p_a64_emit_init(&e, buf, sizeof buf);
+  CHECK(!x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X0, kA64X1, 0u));
+  CHECK(!x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X0, kA64X1, 0xFFFFFFFFu));
+  CHECK(!x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X0, kA64X1, 0x12345678u));
+  CHECK(!x86p_a64_emit_logic_w_imm(&e, kA64Add, kA64X0, kA64X1, 0xFFu));
+  CHECK(e.len == 0u);
+}
+
 int main(void) {
   RUN(test_mov_x_imm64_forms);
   RUN(test_mov_w_imm32_is_32_bit);
@@ -1066,6 +1172,8 @@ int main(void) {
   RUN(test_x87_inline_forms_match_the_assembler);
   RUN(test_mov_x_imm64_fixed_is_always_four_words);
   RUN(test_new_branch_forms_bind);
+  RUN(test_register_window_forms_match_the_assembler);
+  RUN(test_register_window_memory);
   RUN(test_overflow_is_sticky_and_never_writes_past_the_end);
 
   printf("\n%d check(s), %d failure(s) in %d test(s)\n", g_checks, g_failed, g_test_failed);

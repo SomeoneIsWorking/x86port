@@ -234,6 +234,11 @@ static int cond_after_cmp_result(uint8_t cond, X86pA64Cond *out) {
   }
 }
 
+/* The registers a condition is worked out in: not X0-X2, where the tuple's
+   writer left it and a side exit may still store it from. */
+#define COND_A ADDR_TMP
+#define COND_B CARRY_REG
+
 /*
  * PF, flags.c x86p_flag_pf: the parity of the result's LOW BYTE, at every
  * width, for every kind but Explicit and None. AArch64 has no parity flag, so
@@ -263,16 +268,16 @@ static int kind_has_result_parity(int kind) {
 }
 
 static void emit_result_parity(X86pA64Emit *e, int r_reg) {
-  X86pA64Reg r = kA64X0;
+  X86pA64Reg r = COND_A;
   if (r_reg == X86P_A64_FLAG_IN_MEMORY) {
-    x86p_a64_emit_load32(e, kA64X0, CPU_REG, FLAG_R);
+    x86p_a64_emit_load32(e, COND_A, CPU_REG, FLAG_R);
   } else {
     r = (X86pA64Reg)r_reg;
   }
-  x86p_a64_emit_eor_w_w_lsr(e, kA64X0, r, r, 4u);
-  x86p_a64_emit_eor_w_w_lsr(e, kA64X0, kA64X0, kA64X0, 2u);
-  x86p_a64_emit_eor_w_w_lsr(e, kA64X0, kA64X0, kA64X0, 1u);
-  x86p_a64_emit_tst_w_bit0(e, kA64X0);
+  x86p_a64_emit_eor_w_w_lsr(e, COND_A, r, r, 4u);
+  x86p_a64_emit_eor_w_w_lsr(e, COND_A, COND_A, COND_A, 2u);
+  x86p_a64_emit_eor_w_w_lsr(e, COND_A, COND_A, COND_A, 1u);
+  x86p_a64_emit_tst_w_bit0(e, COND_A);
 }
 
 /* Put a flag operand in `reg`, left-aligned for the recorded width: from the
@@ -288,21 +293,37 @@ static void load_aligned(X86pA64Emit *e, X86pA64Reg reg, int32_t offset, int hel
   }
 }
 
-/* a into X0 and b into X1, ordered so neither overwrites the other's source
-   first; a swapped pair (a in X1, b in X0) is reloaded from memory. */
 static void load_operands_aligned(X86pA64Emit *e, const X86pA64FlagRegs *regs, uint8_t shift) {
-  int a = regs->a;
-  const int b = regs->b;
-  if (a == (int)kA64X1 && b == (int)kA64X0) {
-    a = X86P_A64_FLAG_IN_MEMORY;
+  load_aligned(e, COND_A, FLAG_A, regs->a, shift);
+  load_aligned(e, COND_B, FLAG_B, regs->b, shift);
+}
+
+/* NZCV = a - b, or a + b for `add`: straight from the registers the writer
+   left them in when they need no alignment. */
+static void emit_compare(X86pA64Emit *e, const X86pA64FlagRegs *regs, uint8_t shift, int add) {
+  X86pA64Reg a = COND_A;
+  X86pA64Reg b = COND_B;
+  if (shift == 0u && regs->a != X86P_A64_FLAG_IN_MEMORY && regs->b != X86P_A64_FLAG_IN_MEMORY) {
+    a = (X86pA64Reg)regs->a;
+    b = (X86pA64Reg)regs->b;
+  } else {
+    load_operands_aligned(e, regs, shift);
   }
-  if (b == (int)kA64X0) {
-    load_aligned(e, kA64X1, FLAG_B, b, shift);
-    load_aligned(e, kA64X0, FLAG_A, a, shift);
+  if (add) {
+    x86p_a64_emit_cmn_w_w(e, a, b);
+  } else {
+    x86p_a64_emit_cmp_w_w(e, a, b);
+  }
+}
+
+/* The result against zero, the same way. */
+static void emit_compare_result(X86pA64Emit *e, const X86pA64FlagRegs *regs, uint8_t shift) {
+  if (shift == 0u && regs->r != X86P_A64_FLAG_IN_MEMORY) {
+    x86p_a64_emit_cmp_w_imm(e, (X86pA64Reg)regs->r, 0u);
     return;
   }
-  load_aligned(e, kA64X0, FLAG_A, a, shift);
-  load_aligned(e, kA64X1, FLAG_B, b, shift);
+  load_aligned(e, COND_A, FLAG_R, regs->r, shift);
+  x86p_a64_emit_cmp_w_imm(e, COND_A, 0u);
 }
 
 /* The bits of an explicit EFLAGS word a condition is the OR of; 0 for the
@@ -329,17 +350,17 @@ static uint32_t explicit_condition_mask(uint8_t cond) {
 /* An odd condition is its even neighbour's negation (cond.h). */
 static int emit_explicit_condition(X86pA64Emit *e, uint8_t cond, int held_in, X86pA64Cond *out_cc) {
   const uint32_t mask = explicit_condition_mask(cond);
-  X86pA64Reg word = kA64X0;
+  X86pA64Reg word = COND_A;
   if (mask == 0u) {
     return 0;
   }
   if (held_in == X86P_A64_FLAG_IN_MEMORY) {
-    x86p_a64_emit_load32(e, kA64X0, CPU_REG, FLAG_A);
+    x86p_a64_emit_load32(e, COND_A, CPU_REG, FLAG_A);
   } else {
     word = (X86pA64Reg)held_in;
   }
-  x86p_a64_emit_mov_w_imm32(e, CARRY_REG, mask);
-  x86p_a64_emit_tst_w_w(e, word, CARRY_REG);
+  x86p_a64_emit_mov_w_imm32(e, COND_B, mask);
+  x86p_a64_emit_tst_w_w(e, word, COND_B);
   *out_cc = (cond & 1u) ? kA64CondEq : kA64CondNe;
   return 1;
 }
@@ -382,15 +403,13 @@ int x86p_a64_emit_condition_flags(X86pA64Emit *e,
     if (!cond_after_cmp_sub(cond, &cc)) {
       return 0;
     }
-    load_operands_aligned(e, regs, shift);
-    x86p_a64_emit_cmp_w_w(e, kA64X0, kA64X1);
+    emit_compare(e, regs, shift, 0);
     break;
   case (int)kX86pFlagsAdd:
     if (!cond_after_cmn_add(cond, &cc)) {
       return 0;
     }
-    load_operands_aligned(e, regs, shift);
-    x86p_a64_emit_cmn_w_w(e, kA64X0, kA64X1);
+    emit_compare(e, regs, shift, 1);
     break;
   case (int)kX86pFlagsLogic:
     if (!cond_after_cmp_logic(cond, &cc, &constant)) {
@@ -400,8 +419,7 @@ int x86p_a64_emit_condition_flags(X86pA64Emit *e,
       *out_constant = constant;
       return 1;
     }
-    load_aligned(e, kA64X0, FLAG_R, regs->r, shift);
-    x86p_a64_emit_cmp_w_imm(e, kA64X0, 0u);
+    emit_compare_result(e, regs, shift);
     break;
   case (int)kX86pFlagsInc:
   case (int)kX86pFlagsDec:
@@ -411,8 +429,7 @@ int x86p_a64_emit_condition_flags(X86pA64Emit *e,
     if (!cond_after_cmp_result(cond, &cc)) {
       return 0;
     }
-    load_aligned(e, kA64X0, FLAG_R, regs->r, shift);
-    x86p_a64_emit_cmp_w_imm(e, kA64X0, 0u);
+    emit_compare_result(e, regs, shift);
     break;
   default:
     return 0;
@@ -476,6 +493,50 @@ void emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, 
   emit_exits_on(c, kA64CondNe, target, fallthrough);
 }
 
+/*
+ * The branch reads the condition straight off NZCV where it can; its exit is
+ * bound in the tail. Only there may a sunk tuple still be needed, and only an
+ * inline condition leaves the tuple's registers for it.
+ */
+int emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w, int flags_dead) {
+  X86pA64Emit *e = c->e;
+  SideExit *side = &c->side_exits[c->nside_exits];
+  X86pA64SunkFlags sunk = {0};
+  X86pA64Cond cc;
+  int constant;
+  if (flags_dead) {
+    sunk = c->sunk;
+    c->sunk.on = 0;
+  }
+  emit_sunk_flags(c);
+  c->conds++;
+  side->target = target;
+  if (x86p_a64_emit_condition_flags(e, cond, last_kind, last_w, &c->flag_regs_in, &cc, &constant)) {
+    c->cond_inline++;
+    if (constant == 0) {
+      return sunk.on; /* never taken: the flags are dead on the one way on */
+    }
+    side->at = constant > 0 ? x86p_a64_emit_b(e) : x86p_a64_emit_bcc(e, cc);
+  } else {
+    c->sunk = sunk; /* x86p_cond reads the tuple in memory */
+    sunk.on = 0;
+    emit_sunk_flags(c);
+    c->cond_helper_calls++;
+    if (last_kind < 0) {
+      c->cond_unknown_kind++;
+    }
+    x86p_a64_emit_mov_w_imm32(e, kA64X0, (uint32_t)cond);
+    x86p_a64_emit_lea64(e, kA64X1, CPU_REG, flags_off());
+    emit_call(e, (void *)&x86p_cond);
+    side->at = x86p_a64_emit_cbnz_w(e, kA64X0);
+  }
+  side->flags = sunk;
+  side->vectors = e->vectors.dirty;
+  c->nside_exits++;
+  c->tail_reserve += SIDE_EXIT_BYTES;
+  return sunk.on;
+}
+
 /* SETcc materialises the canonical condition evaluator's 0/1 result without
    touching guest flags. A memory destination computes the condition first,
    then preserves it in CARRY_REG while the shared address/bounds path uses
@@ -499,13 +560,27 @@ void emit_cmovcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_
   const int w = dst->size;
 
   c->conds++;
+  if (w == 4 && src->kind == kX86pOperandReg) {
+    X86pA64Cond cc;
+    int constant;
+    if (x86p_a64_emit_condition_flags(c->e, insn->cond, last_kind, last_w, &c->flag_regs_in, &cc, &constant)) {
+      const X86pA64Reg to = guest_reg(dst->reg);
+      c->cond_inline++;
+      if (constant < 0) {
+        x86p_a64_emit_csel_w(c->e, cc, to, guest_reg(src->reg), to);
+      } else if (constant > 0 && src->reg != dst->reg) {
+        x86p_a64_emit_mov_w_w(c->e, to, guest_reg(src->reg));
+      }
+      emit_wrote_reg(c->e, dst->reg);
+      return;
+    }
+  }
   emit_condition_value(c, insn->cond, last_kind, last_w);
   /* CARRY_REG survives the address computation; the source is read, and may
      fault, whether or not the condition holds. */
   x86p_a64_emit_mov_w_w(c->e, CARRY_REG, kA64X0);
   if (src->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, src, insn_eip, w);
-    emit_load_w(c->e, kA64X1, HOSTPTR_REG, 0, w);
+    emit_guest_load(c, kA64X1, src, insn_eip, w);
   } else {
     emit_load_w(c->e, kA64X1, CPU_REG, reg_off(src->reg), w);
   }

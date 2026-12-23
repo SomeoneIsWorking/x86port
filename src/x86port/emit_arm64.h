@@ -105,6 +105,45 @@ typedef enum X86pA64Cond {
   kA64CondAl = 0xE
 } X86pA64Cond;
 
+/*
+ * THE REGISTER WINDOW: eight words of memory that live in host registers. While
+ * `on`, an access through an emitter below to a word, halfword or byte of
+ * [base + disp, base + disp + 32) reads or writes host[word] instead; one of
+ * another size or shape overflows the emitter rather than reach memory that is
+ * out of date. With `through`, every write goes to memory as well.
+ */
+typedef struct X86pA64Window {
+  int on;
+  int through;
+  X86pA64Reg base;
+  int32_t disp;
+  X86pA64Reg host[8];
+} X86pA64Window;
+
+/*
+ * THE VECTOR REGISTERS: eight 16-byte registers of memory that a block holds in
+ * V16..V23 as it uses them. `valid` ones hold the register's value; `dirty`
+ * ones hold a value memory does not, and are stored before anything else may
+ * look. A call clobbers V16..V23, so x86p_a64_emit_blr stores the dirty ones
+ * before it and loads the valid ones after it: `valid` and `dirty` are then as
+ * they were, on a path that is only sometimes taken too. With `through`, every
+ * write goes to memory at once.
+ *
+ * With `x86_math`, the code runs with FPCR.AH and FPCR.NEP set (FEAT_AFP): a
+ * NaN result, FMIN, FMAX and what a scalar operation leaves in the upper lanes
+ * are x86's. x86p_a64_emit_blr gives the callee the ordinary FPCR.
+ */
+typedef struct X86pA64Vectors {
+  int on;
+  int through;
+  int x86_math;
+  X86pA64Reg base;
+  int32_t disp;
+  uint8_t valid;
+  uint8_t dirty;
+} X86pA64Vectors;
+#define X86P_A64_FIRST_VECTOR 16u
+
 /* The output buffer. Same shape and discipline as X86pEmit in emit_x64.h. */
 typedef struct X86pA64Emit {
   uint8_t *buf;
@@ -121,10 +160,20 @@ typedef struct X86pA64Emit {
   int32_t fwd_disp;
   X86pA64Reg fwd_base;
   X86pA64Reg fwd_src;
+  X86pA64Window window;
+  X86pA64Vectors vectors;
 } X86pA64Emit;
 
 void x86p_a64_emit_init(X86pA64Emit *e, void *buf, size_t cap);
 int x86p_a64_emit_ok(const X86pA64Emit *e);
+
+/* Write all eight window registers to their memory, or read them from it. */
+void x86p_a64_emit_window_store(X86pA64Emit *e);
+void x86p_a64_emit_window_load(X86pA64Emit *e);
+/* An instruction wrote host[word] itself: its store, when writes go through. */
+void x86p_a64_emit_window_wrote(X86pA64Emit *e, unsigned word);
+/* Whether an access of `size` bytes at [base + disp] touches the window. */
+int x86p_a64_emit_in_window(const X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t size);
 
 /* ---- moves --------------------------------------------------------------- */
 
@@ -177,6 +226,11 @@ void x86p_a64_emit_store16_reg(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X8
 void x86p_a64_emit_store16_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint16_t imm);
 void x86p_a64_emit_store32_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t imm);
 
+/* The `size`-byte (1, 2 or 4) load, zero-extended, and store at
+   [x(base), w(offset), uxtw]: a guest offset into a host mapping. */
+void x86p_a64_emit_load_at(X86pA64Emit *e, int size, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset);
+void x86p_a64_emit_store_at(X86pA64Emit *e, int size, X86pA64Reg base, X86pA64Reg offset, X86pA64Reg src);
+
 /* add x(dst), x(base), #disp -- an ADDRESS inside the guest CPU struct, for a
    helper that takes a pointer to part of it. `disp` is folded through one or
    two ADD/MOVK-style immediate emits when it does not fit a single 12-bit
@@ -198,6 +252,9 @@ void x86p_a64_emit_alu_w_w_w(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, X86p
    or the negation of either with the operation flipped. Returns 0 having
    emitted nothing otherwise. */
 int x86p_a64_emit_add_sub_w_imm(X86pA64Emit *e, int is_sub, X86pA64Reg dst, X86pA64Reg src, uint32_t imm);
+/* and/orr/eor w(dst), w(src), #imm when the immediate is a bitmask one
+   instruction can hold. Returns 0 having emitted nothing otherwise. */
+int x86p_a64_emit_logic_w_imm(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, X86pA64Reg src, uint32_t imm);
 /* <alu> w(dst), w(dst), #imm */
 void x86p_a64_emit_alu_w_imm(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, uint32_t imm);
 /* <alu> x(dst), x(dst), x(src) -- 64-bit, for host pointer arithmetic only. */
@@ -298,6 +355,8 @@ void x86p_a64_emit_ucvtf_d_x(X86pA64Emit *e, unsigned dst, X86pA64Reg src);
 void x86p_a64_emit_bfi_w(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned lsb, unsigned width);
 /* ubfx w(dst), w(src), #lsb, #width / the 64-bit form: the field, zero-extended. */
 void x86p_a64_emit_ubfx_w(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned lsb, unsigned width);
+/* sbfx w(dst), w(src), #lsb, #width: the field, sign-extended. */
+void x86p_a64_emit_sbfx_w(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned lsb, unsigned width);
 void x86p_a64_emit_ubfx_x(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned lsb, unsigned width);
 /* lsl x(dst), x(src), #count (count 1..63). */
 void x86p_a64_emit_lsl_x_imm(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned count);

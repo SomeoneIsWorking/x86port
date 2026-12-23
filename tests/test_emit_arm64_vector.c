@@ -247,6 +247,31 @@ static void test_words_match_the_assembler(void) {
   CHECK_WORD("sshr v1.4s, v2.4s, #32", 0x4F200441u, x86p_a64_emit_vector_shift(&e, kA64VSshr, 2u, 1u, 2u, 32u));
   CHECK_WORD("sshr v1.2d, v2.2d, #1", 0x4F7F0441u, x86p_a64_emit_vector_shift(&e, kA64VSshr, 3u, 1u, 2u, 1u));
   CHECK_WORD("sshr v1.2d, v2.2d, #64", 0x4F400441u, x86p_a64_emit_vector_shift(&e, kA64VSshr, 3u, 1u, 2u, 64u));
+  CHECK_WORD("fmax v1.4s, v2.4s, v3.4s", 0x4E23F441u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFmax4s, 1u, 2u, 3u));
+  CHECK_WORD("fmax v1.2d, v2.2d, v3.2d", 0x4E63F441u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFmax2d, 1u, 2u, 3u));
+  CHECK_WORD("fmax s1, s2, s3", 0x1E234841u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFmaxS, 1u, 2u, 3u));
+  CHECK_WORD("fmax d1, d2, d3", 0x1E634841u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFmaxD, 1u, 2u, 3u));
+  CHECK_WORD("fmin v1.4s, v2.4s, v3.4s", 0x4EA3F441u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFmin4s, 1u, 2u, 3u));
+  CHECK_WORD("fmin v1.2d, v2.2d, v3.2d", 0x4EE3F441u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFmin2d, 1u, 2u, 3u));
+  CHECK_WORD("fmin s1, s2, s3", 0x1E235841u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFminS, 1u, 2u, 3u));
+  CHECK_WORD("fmin d1, d2, d3", 0x1E635841u, x86p_a64_emit_vector(&e, (uint32_t)kA64VFminD, 1u, 2u, 3u));
+  CHECK_WORD("uzp1 v1.4s, v2.4s, v3.4s",
+             0x4E831841u,
+             x86p_a64_emit_vector(&e, x86p_a64_vector_size(kA64VUzp1, 2u), 1u, 2u, 3u));
+  CHECK_WORD("uzp2 v1.4s, v2.4s, v3.4s",
+             0x4E835841u,
+             x86p_a64_emit_vector(&e, x86p_a64_vector_size(kA64VUzp2, 2u), 1u, 2u, 3u));
+  CHECK_WORD("trn1 v1.4s, v2.4s, v3.4s",
+             0x4E832841u,
+             x86p_a64_emit_vector(&e, x86p_a64_vector_size(kA64VTrn1, 2u), 1u, 2u, 3u));
+  CHECK_WORD("trn2 v1.4s, v2.4s, v3.4s",
+             0x4E836841u,
+             x86p_a64_emit_vector(&e, x86p_a64_vector_size(kA64VTrn2, 2u), 1u, 2u, 3u));
+  CHECK_WORD("rev64 v1.4s, v2.4s", 0x4EA00841u, x86p_a64_emit_vector(&e, (uint32_t)kA64VRev644s, 1u, 2u, 0u));
+  CHECK_WORD("mov v1.8b, v2.8b", 0x0EA21C41u, x86p_a64_emit_vector(&e, (uint32_t)kA64VMovLow, 1u, 2u, 2u));
+  CHECK_WORD("zip1 v1.2d, v2.2d, v3.2d",
+             0x4EC33841u,
+             x86p_a64_emit_vector(&e, x86p_a64_vector_size(kA64VZip1, 3u), 1u, 2u, 3u));
   CHECK_WORD("ldr s1, [x19, #12]", 0xBD400E61u, x86p_a64_emit_load_v(&e, 4u, 1u, kA64X19, 12));
   CHECK_WORD("str s1, [x11, #12]", 0xBD000D61u, x86p_a64_emit_store_v(&e, 4u, kA64X11, 12, 1u));
   CHECK_WORD("ldr d1, [x19, #8]", 0xFD400661u, x86p_a64_emit_load_v(&e, 8u, 1u, kA64X19, 8));
@@ -264,8 +289,38 @@ static void test_what_cannot_be_encoded_is_refused(void) {
   CHECK_REFUSED(x86p_a64_emit_load_v(&e, 4u, 1u, kA64X19, 4 * 4096));
 }
 
+/* The words are llvm-mc's for the text beside them. */
+static void test_a_call_stores_and_loads_the_vector_registers(void) {
+  static const uint32_t want[] = {
+      0xAD03C670u, /* stp q16, q17, [x19, #112] */
+      0x3D802A73u, /* str q19, [x19, #160] */
+      0xD51B441Fu, /* msr fpcr, xzr */
+      0xD63F0060u, /* blr x3 */
+      0x528000C9u, /* mov w9, #6 */
+      0xD51B4409u, /* msr fpcr, x9 */
+      0xAD43C670u, /* ldp q16, q17, [x19, #112] */
+      0xAD455273u, /* ldp q19, q20, [x19, #160] */
+  };
+  uint8_t buf[64];
+  X86pA64Emit e;
+  x86p_a64_emit_init(&e, buf, sizeof buf);
+  e.vectors.on = 1;
+  e.vectors.x86_math = 1;
+  e.vectors.base = kA64X19;
+  e.vectors.disp = 112;
+  e.vectors.valid = 0x1Bu;
+  e.vectors.dirty = 0x0Bu;
+  x86p_a64_emit_blr(&e, kA64X3);
+  g_checks++;
+  if (!x86p_a64_emit_ok(&e) || e.len != sizeof want || memcmp(buf, want, sizeof want) != 0) {
+    g_failed++;
+    printf("    FAIL the registers around a call: %zu byte(s)\n", e.len);
+  }
+}
+
 int main(void) {
   test_words_match_the_assembler();
+  test_a_call_stores_and_loads_the_vector_registers();
   test_what_cannot_be_encoded_is_refused();
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

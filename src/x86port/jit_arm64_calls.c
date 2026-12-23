@@ -10,7 +10,7 @@
 
 static void emit_call_with_cpu(BlockCtx *c, void *fn) {
   x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
-  emit_call(c->e, fn);
+  emit_cpu_call(c->e, fn);
 }
 
 void emit_simd_call(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
@@ -27,7 +27,8 @@ void emit_simd_call(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   emit_call_with_cpu(c, (void *)&x86p_jit_simd_call);
 }
 
-/* HOSTPTR_REG = the `w`-byte operand: guest memory, or the register in X86pCpu. */
+/* HOSTPTR_REG = the `w`-byte operand: guest memory, or the register in X86pCpu, which holds it from
+   emit_call_with_cpu's store to its load. */
 static void emit_operand_pointer(BlockCtx *c, const X86pOperand *o, uint32_t pc, int w) {
   if (o->kind == kX86pOperandMem) {
     emit_mem_prepare_w(c, o, pc, w);
@@ -65,8 +66,11 @@ void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
 
 void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *dst = &insn->operand[0], *src = &insn->operand[1];
-  emit_operand_pointer(c, src, pc, src->size);
-  emit_load_w(c->e, kA64X2, HOSTPTR_REG, 0, src->size);
+  if (src->kind == kX86pOperandMem) {
+    emit_guest_load(c, kA64X2, src, pc, src->size);
+  } else {
+    emit_load_w(c->e, kA64X2, CPU_REG, reg_off(src->reg), src->size);
+  }
   x86p_a64_emit_mov_w_imm32(c->e, kA64X1, (uint32_t)dst->reg);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X3, insn->op == (uint8_t)kX86pInsnBsr);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X4, (uint32_t)dst->size);
@@ -119,7 +123,7 @@ void emit_string(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   x86p_a64_emit_mov_w_imm32(c->e, kA64X2, insn->str);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X3, insn->rep);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X4, insn->str_width);
-  emit_call(c->e, (void *)&jit_string);
+  emit_cpu_call(c->e, (void *)&jit_string);
   x86p_a64_emit_tst_w_w(c->e, kA64X0, kA64X0);
   x86p_a64_emit_mov_w_imm32(c->e, FAULTPC_REG, insn_eip);
   failed = x86p_a64_emit_bcc(c->e, kA64CondEq);

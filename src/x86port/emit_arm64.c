@@ -10,6 +10,8 @@
  */
 #include "emit_arm64.h"
 
+#include "emit_arm64_vector.h"
+
 #include <string.h>
 
 void x86p_a64_emit_init(X86pA64Emit *e, void *buf, size_t cap) {
@@ -25,6 +27,8 @@ void x86p_a64_emit_init(X86pA64Emit *e, void *buf, size_t cap) {
   e->fwd_disp = 0;
   e->fwd_base = kA64X0;
   e->fwd_src = kA64X0;
+  memset(&e->window, 0, sizeof e->window);
+  memset(&e->vectors, 0, sizeof e->vectors);
 }
 
 int x86p_a64_emit_ok(const X86pA64Emit *e) {
@@ -217,6 +221,99 @@ ldst_unsigned(X86pA64Emit *e, uint32_t base_word, X86pA64Reg rt, X86pA64Reg rn, 
 #define LDRH_BASE 0x79400000u
 #define STRH_BASE 0x79000000u
 
+/* ---- the register window (emit_arm64.h) */
+
+int x86p_a64_emit_in_window(const X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t size) {
+  const int64_t at = (int64_t)disp - e->window.disp;
+  return e->window.on && base == e->window.base && at < 32 && at + (int64_t)size > 0;
+}
+
+/* The host register holding the `size`-byte field and its lowest bit, or 0. */
+static int window_field(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t size, X86pA64Reg *host, unsigned *lsb) {
+  uint32_t at;
+  if (!x86p_a64_emit_in_window(e, base, disp, size)) {
+    return 0;
+  }
+  at = (uint32_t)(disp - e->window.disp);
+  if (disp < e->window.disp || at % 4u + size > 4u) {
+    e->overflow = 1; /* not one register's field */
+  }
+  *host = e->window.host[(at / 4u) & 7u];
+  *lsb = (at % 4u) * 8u;
+  return 1;
+}
+
+static void window_read(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg host, unsigned lsb, uint32_t size) {
+  if (size == 4u) {
+    if (dst != host) {
+      x86p_a64_emit_mov_w_w(e, dst, host);
+    }
+    return;
+  }
+  x86p_a64_emit_ubfx_w(e, dst, host, lsb, size * 8u);
+}
+
+static void window_write(X86pA64Emit *e, X86pA64Reg host, unsigned lsb, uint32_t size, X86pA64Reg src) {
+  if (size == 4u) {
+    if (src != host) {
+      x86p_a64_emit_mov_w_w(e, host, src);
+    }
+    return;
+  }
+  x86p_a64_emit_bfi_w(e, host, src, lsb, size * 8u);
+}
+
+static void pairs(X86pA64Emit *e, uint32_t word) {
+  unsigned i;
+  for (i = 0; i < 8u; i += 2u) {
+    const int32_t disp = e->window.disp + (int32_t)(i * 4u);
+    if (!e->window.on || disp % 4 != 0 || disp < -256 || disp > 252) {
+      e->overflow = 1;
+      return;
+    }
+    put32(e,
+          word | (((uint32_t)(disp / 4) & 0x7Fu) << 15) | ((uint32_t)e->window.host[i + 1u] << 10) |
+              ((uint32_t)e->window.base << 5) | (uint32_t)e->window.host[i]);
+  }
+}
+
+void x86p_a64_emit_window_store(X86pA64Emit *e) {
+  pairs(e, 0x29000000u); /* STP Wt, Wt2, [Xn, #imm] */
+}
+
+void x86p_a64_emit_window_load(X86pA64Emit *e) {
+  pairs(e, 0x29400000u); /* LDP Wt, Wt2, [Xn, #imm] */
+}
+
+void x86p_a64_emit_window_wrote(X86pA64Emit *e, unsigned word) {
+  if (e->window.on && e->window.through) {
+    ldst_unsigned(e, STR_W_BASE, e->window.host[word & 7u], e->window.base, e->window.disp + (int32_t)(word * 4u), 4);
+  }
+}
+
+static void load(X86pA64Emit *e, uint32_t word, X86pA64Reg dst, X86pA64Reg base, int32_t disp, uint32_t size) {
+  X86pA64Reg host;
+  unsigned lsb;
+  if (window_field(e, base, disp, size, &host, &lsb)) {
+    window_read(e, dst, host, lsb, size);
+    return;
+  }
+  ldst_unsigned(e, word, dst, base, disp, (int)size);
+}
+
+/* Returns 1 when the value went to memory at [base + disp]. */
+static int store(X86pA64Emit *e, uint32_t word, X86pA64Reg base, int32_t disp, X86pA64Reg src, uint32_t size) {
+  X86pA64Reg host;
+  unsigned lsb;
+  if (window_field(e, base, disp, size, &host, &lsb)) {
+    window_write(e, host, lsb, size, src);
+    x86p_a64_emit_window_wrote(e, (unsigned)(disp - e->window.disp) / 4u);
+    return 0;
+  }
+  ldst_unsigned(e, word, src, base, disp, (int)size);
+  return 1;
+}
+
 void x86p_a64_emit_load32(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, int32_t disp) {
   if (e->len == e->fwd_at && base == e->fwd_base && disp == e->fwd_disp) {
     if (dst != e->fwd_src) {
@@ -224,10 +321,12 @@ void x86p_a64_emit_load32(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, int32
     }
     return;
   }
-  ldst_unsigned(e, LDR_W_BASE, dst, base, disp, 4);
+  load(e, LDR_W_BASE, dst, base, disp, 4u);
 }
 void x86p_a64_emit_store32(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X86pA64Reg src) {
-  ldst_unsigned(e, STR_W_BASE, src, base, disp, 4);
+  if (!store(e, STR_W_BASE, base, disp, src, 4u)) {
+    return;
+  }
   e->fwd_at = e->len;
   e->fwd_disp = disp;
   e->fwd_base = base;
@@ -235,7 +334,7 @@ void x86p_a64_emit_store32(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X86pA6
 }
 void x86p_a64_emit_store_pair32(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X86pA64Reg a, X86pA64Reg b) {
   /* STP Wa, Wb, [Xn, #disp] (signed offset) -- base 0x29000000, imm7 = disp/4. */
-  if (disp % 4 != 0 || disp < -256 || disp > 252) {
+  if (disp % 4 != 0 || disp < -256 || disp > 252 || x86p_a64_emit_in_window(e, base, disp, 8u)) {
     x86p_a64_emit_store32(e, base, disp, a);
     x86p_a64_emit_store32(e, base, disp + 4, b);
     return;
@@ -245,22 +344,34 @@ void x86p_a64_emit_store_pair32(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X
             (uint32_t)a);
 }
 void x86p_a64_emit_load64(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, int32_t disp) {
-  ldst_unsigned(e, LDR_X_BASE, dst, base, disp, 8);
+  load(e, LDR_X_BASE, dst, base, disp, 8u);
 }
 void x86p_a64_emit_store64(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X86pA64Reg src) {
-  ldst_unsigned(e, STR_X_BASE, src, base, disp, 8);
+  (void)store(e, STR_X_BASE, base, disp, src, 8u);
 }
 void x86p_a64_emit_load8_zx(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, int32_t disp) {
-  ldst_unsigned(e, LDRB_BASE, dst, base, disp, 1);
+  load(e, LDRB_BASE, dst, base, disp, 1u);
 }
 void x86p_a64_emit_store8_reg(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X86pA64Reg src) {
-  ldst_unsigned(e, STRB_BASE, src, base, disp, 1);
+  (void)store(e, STRB_BASE, base, disp, src, 1u);
 }
 void x86p_a64_emit_load16_zx(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, int32_t disp) {
-  ldst_unsigned(e, LDRH_BASE, dst, base, disp, 2);
+  load(e, LDRH_BASE, dst, base, disp, 2u);
 }
 void x86p_a64_emit_store16_reg(X86pA64Emit *e, X86pA64Reg base, int32_t disp, X86pA64Reg src) {
-  ldst_unsigned(e, STRH_BASE, src, base, disp, 2);
+  (void)store(e, STRH_BASE, base, disp, src, 2u);
+}
+
+/* Register offset, option UXTW, no shift; the size is bits 31:30. */
+static void at_offset(X86pA64Emit *e, uint32_t word, int size, X86pA64Reg rt, X86pA64Reg base, X86pA64Reg offset) {
+  const uint32_t bits = size == 1 ? 0u : size == 2 ? 1u : 2u;
+  put32(e, word | (bits << 30) | ((uint32_t)offset << 16) | ((uint32_t)base << 5) | (uint32_t)rt);
+}
+void x86p_a64_emit_load_at(X86pA64Emit *e, int size, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset) {
+  at_offset(e, 0x38604800u, size, dst, base, offset);
+}
+void x86p_a64_emit_store_at(X86pA64Emit *e, int size, X86pA64Reg base, X86pA64Reg offset, X86pA64Reg src) {
+  at_offset(e, 0x38204800u, size, src, base, offset);
 }
 
 void x86p_a64_emit_store8_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint8_t imm) {
@@ -272,6 +383,13 @@ void x86p_a64_emit_store16_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, ui
   x86p_a64_emit_store16_reg(e, base, disp, kA64X9);
 }
 void x86p_a64_emit_store32_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t imm) {
+  X86pA64Reg host;
+  unsigned lsb;
+  if (window_field(e, base, disp, 4u, &host, &lsb)) {
+    x86p_a64_emit_mov_w_imm32(e, host, imm);
+    x86p_a64_emit_window_wrote(e, (unsigned)(disp - e->window.disp) / 4u);
+    return;
+  }
   x86p_a64_emit_mov_w_imm32(e, kA64X9, imm);
   x86p_a64_emit_store32(e, base, disp, kA64X9);
 }
@@ -322,30 +440,56 @@ void x86p_a64_emit_alu_w_w_w(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, X86p
   alu_shifted_reg(e, 0, op, dst, a, b);
 }
 
-/* AND/ORR/EOR (immediate), restricted to the one shape this backend needs: a
-   contiguous run of `n` one-bits at the bottom of the word (n in 1..31), no
-   rotation. That covers every mask this JIT ever ANDs with (0xFF, 0xFFFF)
-   and is a single documented case of the general bitmask-immediate encoding
-   (N=0, immr=0, imms=n-1) rather than the full decoder. */
-static int contiguous_lsb_ones(uint32_t v, unsigned *n_out) {
-  unsigned n = 0;
-  if (v == 0 || v == 0xFFFFFFFFu) {
+/*
+ * The bitmask immediate of AND/ORR/EOR: a run of ones, rotated, repeated in
+ * elements of 2, 4, 8, 16 or 32 bits. `imms` holds the element size (its high
+ * bits) and the run's length less one, `immr` the right rotation. All zeros and
+ * all ones have no encoding.
+ */
+static int bitmask_immediate(uint32_t v, uint32_t *immr, uint32_t *imms) {
+  unsigned size = 32u;
+  unsigned ones = 0u;
+  unsigned rotate;
+  uint32_t mask;
+  uint32_t element;
+  if (v == 0u || v == 0xFFFFFFFFu) {
     return 0;
   }
-  while (n < 32 && (v & (1u << n))) {
-    n++;
+  while (size > 2u) {
+    const unsigned half = size / 2u;
+    const uint32_t low = (1u << half) - 1u;
+    if ((v & low) != ((v >> half) & low)) {
+      break;
+    }
+    size = half;
   }
-  if (n >= 32 || (v >> n) != 0) {
-    return 0;
+  mask = size == 32u ? 0xFFFFFFFFu : (1u << size) - 1u;
+  element = v & mask;
+  for (mask = element; mask; mask &= mask - 1u) {
+    ones++;
   }
-  *n_out = n;
-  return 1;
+  /* The rotation that brings the run to the bottom, if it is one run. */
+  for (rotate = 0u; rotate < size; rotate++) {
+    const uint32_t run = ones == 32u ? 0xFFFFFFFFu : (1u << ones) - 1u;
+    const uint32_t up = rotate == 0u ? run : (run >> rotate) | (run << (size - rotate));
+    if ((size == 32u ? up : up & ((1u << size) - 1u)) == element) {
+      *immr = rotate;
+      *imms = ((~(size * 2u - 1u)) & 0x3Fu) | (ones - 1u);
+      return 1;
+    }
+  }
+  return 0;
 }
 
-static void logical_imm(X86pA64Emit *e, int sf, unsigned opc, X86pA64Reg dst, unsigned n_ones) {
-  uint32_t word = ((uint32_t)sf << 31) | (opc << 29) | (0x24u << 23) | (0u << 22) /* N */ | (0u << 16) /* immr */ |
-                  (((uint32_t)n_ones - 1u) << 10) /* imms */ | ((uint32_t)dst << 5) | (uint32_t)dst;
-  put32(e, word);
+int x86p_a64_emit_logic_w_imm(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, X86pA64Reg src, uint32_t imm) {
+  const uint32_t opc = op == kA64And ? 0u : op == kA64Orr ? 1u : 2u;
+  uint32_t immr;
+  uint32_t imms;
+  if (op == kA64Add || op == kA64Sub || !bitmask_immediate(imm, &immr, &imms)) {
+    return 0;
+  }
+  put32(e, (opc << 29) | (0x24u << 23) | (immr << 16) | (imms << 10) | ((uint32_t)src << 5) | (uint32_t)dst);
+  return 1;
 }
 
 int x86p_a64_emit_add_sub_w_imm(X86pA64Emit *e, int is_sub, X86pA64Reg dst, X86pA64Reg src, uint32_t imm) {
@@ -376,25 +520,16 @@ void x86p_a64_emit_alu_w_imm(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, uint
     x86p_a64_emit_alu_w_w(e, op, dst, kA64X9);
     return;
   }
-  /* AND/ORR/EOR immediate. */
-  {
-    unsigned n;
-    unsigned opc = (op == kA64And) ? 0u : (op == kA64Orr) ? 1u : 2u;
-    if (op == kA64And && contiguous_lsb_ones(imm, &n)) {
-      logical_imm(e, 0, 0u, dst, n);
-      return;
-    }
-    if (op == kA64Eor && imm == 0xFFFFFFFFu) {
-      /* Bitwise NOT: MVN dst, dst == ORN dst, XZR, dst (N=1 ORR variant). */
-      uint32_t word = (0u << 31) | (1u << 29) | (0x0Au << 24) | (1u << 21) /* N */ | ((uint32_t)dst << 16) |
-                      (31u << 5) | (uint32_t)dst;
-      put32(e, word);
-      return;
-    }
-    (void)opc;
-    x86p_a64_emit_mov_w_imm32(e, kA64X9, imm);
-    x86p_a64_emit_alu_w_w(e, op, dst, kA64X9);
+  if (x86p_a64_emit_logic_w_imm(e, op, dst, dst, imm)) {
+    return;
   }
+  if (op == kA64Eor && imm == 0xFFFFFFFFu) {
+    /* Bitwise NOT: MVN dst, dst == ORN dst, XZR, dst (N=1 ORR variant). */
+    put32(e, (1u << 29) | (0x0Au << 24) | (1u << 21) | ((uint32_t)dst << 16) | (31u << 5) | (uint32_t)dst);
+    return;
+  }
+  x86p_a64_emit_mov_w_imm32(e, kA64X9, imm);
+  x86p_a64_emit_alu_w_w(e, op, dst, kA64X9);
 }
 
 void x86p_a64_emit_alu_x_imm(X86pA64Emit *e, X86pA64Alu op, X86pA64Reg dst, uint32_t imm) {
@@ -658,6 +793,14 @@ void x86p_a64_emit_ubfx_w(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsign
   ubfm(e, 0, dst, src, lsb, lsb + width - 1u);
 }
 
+void x86p_a64_emit_sbfx_w(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned lsb, unsigned width) {
+  if (width == 0 || lsb + width > 32u) {
+    e->overflow = 1;
+    return;
+  }
+  bitfield(e, 0u /* SBFM */, dst, src, lsb, lsb + width - 1u);
+}
+
 void x86p_a64_emit_ubfx_x(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, unsigned lsb, unsigned width) {
   if (width == 0 || lsb + width > 64u) {
     e->overflow = 1;
@@ -890,7 +1033,9 @@ void x86p_a64_emit_ret(X86pA64Emit *e) {
 }
 
 void x86p_a64_emit_blr(X86pA64Emit *e, X86pA64Reg target) {
+  x86p_a64_emit_vectors_before_call(e);
   put32(e, 0xD63F0000u | ((uint32_t)target << 5));
+  x86p_a64_emit_vectors_after_call(e);
 }
 
 void x86p_a64_emit_br(X86pA64Emit *e, X86pA64Reg target) {

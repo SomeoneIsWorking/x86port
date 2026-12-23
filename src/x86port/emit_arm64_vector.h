@@ -43,6 +43,14 @@ typedef enum X86pA64Vector {
   kA64VFdivD = 0x1E601800,
   kA64VFsqrtD = 0x1E61C000,
   kA64VFcmpD = 0x1E602000,
+  kA64VFmax4s = 0x4E20F400,
+  kA64VFmin4s = 0x4EA0F400,
+  kA64VFmax2d = 0x4E60F400,
+  kA64VFmin2d = 0x4EE0F400,
+  kA64VFmaxS = 0x1E204800,
+  kA64VFminS = 0x1E205800,
+  kA64VFmaxD = 0x1E604800,
+  kA64VFminD = 0x1E605800,
   /* Conversions. X/W destinations and sources are general registers. */
   kA64VScvtfSW = 0x1E220000,
   kA64VScvtfDW = 0x1E620000,
@@ -82,6 +90,12 @@ typedef enum X86pA64Vector {
   kA64VExt = 0x6E000000,     /* bytes of Rm:Rn from byte (bits 14:11) */
   kA64VZip1 = 0x4E003800,    /* element size in bits 23:22 */
   kA64VZip2 = 0x4E007800,
+  kA64VUzp1 = 0x4E001800,
+  kA64VUzp2 = 0x4E005800,
+  kA64VTrn1 = 0x4E002800,
+  kA64VTrn2 = 0x4E006800,
+  kA64VRev644s = 0x4EA00800,
+  kA64VMovLow = 0x0EA01C00, /* Rn = Rm: its low half, the upper cleared */
   kA64VUshr4sBy31 = 0x6F210400,
   kA64VUsra2dBy31 = 0x6F611400,
   kA64VUshr2dBy63 = 0x6F410400,
@@ -131,5 +145,23 @@ void x86p_a64_emit_vector_shift(
 /* ldr/str of 4, 8 or 16 bytes; a load clears the rest of the register. */
 void x86p_a64_emit_load_v(X86pA64Emit *e, unsigned bytes, unsigned vreg, X86pA64Reg base, int32_t disp);
 void x86p_a64_emit_store_v(X86pA64Emit *e, unsigned bytes, X86pA64Reg base, int32_t disp, unsigned vreg);
+
+/* The vector registers (X86pA64Vectors). `read` loads register `index` unless
+   it is held, and returns the V register; the code that changes one names
+   x86p_a64_vector_register(index) as its destination and then calls `wrote`. A read that
+   loads must not be on a path that is only sometimes taken. */
+static inline unsigned x86p_a64_vector_register(unsigned index) {
+  return X86P_A64_FIRST_VECTOR + (index & 7u);
+}
+unsigned x86p_a64_emit_vector_read(X86pA64Emit *e, unsigned index);
+void x86p_a64_emit_vector_wrote(X86pA64Emit *e, unsigned index);
+/* Memory holds them all; they stay held. */
+void x86p_a64_emit_vectors_flush(X86pA64Emit *e);
+/* The halves of what x86p_a64_emit_blr does around a call. */
+void x86p_a64_emit_vectors_before_call(X86pA64Emit *e);
+void x86p_a64_emit_vectors_after_call(X86pA64Emit *e);
+/* FPCR for `x86_math`, or the ordinary one. The first clobbers X9. */
+void x86p_a64_emit_x86_math_on(X86pA64Emit *e);
+void x86p_a64_emit_x86_math_off(X86pA64Emit *e);
 
 #endif /* X86PORT_EMIT_ARM64_VECTOR_H */

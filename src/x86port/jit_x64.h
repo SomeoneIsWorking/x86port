@@ -131,12 +131,13 @@ const char *x86p_jit_status_name(X86pJitStatus s);
 #define X86P_JIT_EPILOGUE_BYTES 640u
 /* The frame the block opens before its first instruction: at most eight
    pushes, the stack adjustment and the CPU pointer move -- 19 bytes on Win64;
-   on ARM64 two general and four floating register pairs, the CPU pointer move
-   and the four-instruction load of the mapping's base, 48 bytes. Enforced like
+   on ARM64 six general and four floating register pairs, the CPU pointer move,
+   the four-instruction load of the mapping's base and four loads of the guest's
+   registers, 76 bytes. Enforced like
    the two bounds above. Leaving it out of the minimum let a region with less
    than this to spare above the other two translate nothing and be refused as
    unsupported instead of flushed. */
-#define X86P_JIT_PROLOGUE_BYTES 64u
+#define X86P_JIT_PROLOGUE_BYTES 80u
 /* Storing every register a block kept back: seven dword stores and eight
    sixteen-byte ones on x64. */
 #define X86P_JIT_WRITE_BACK_BYTES 112u

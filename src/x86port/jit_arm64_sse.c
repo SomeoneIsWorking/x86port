@@ -1,19 +1,20 @@
 /*
  * jit_arm64_sse.c -- SSE and SSE2 on XMM registers as Advanced SIMD.
  *
- * An XMM register is loaded from X86pCpu, computed on in V0..V7 and stored
- * back, always as a whole Q register, so that a load finds the last store and
- * the core can forward it. Host memory comes from HOSTPTR_REG.
+ * XMM0..XMM7 are V16..V23 inside a block (X86pA64Vectors), V0..V5 scratch.
+ * Host memory comes from HOSTPTR_REG.
  *
  * Where the two instruction sets give different answers:
  *   - A NaN result. x86 returns the first operand's NaN, else the second's,
- *     else a negative quiet one; ARM's rule and its default NaN differ. The
- *     inline path tests the result, and a block's cold tail runs the
- *     instruction's semantics owner (jit_call_forms.h) instead.
- *   - MIN and MAX return the second operand on equality or a NaN: a compare
- *     and a select, not FMIN.
+ *     else a negative quiet one; ARM's rule and its default NaN differ.
+ *   - MIN and MAX return the second operand on equality or a NaN.
+ *   - A scalar operation keeps the destination's other lanes; ARM clears them.
  *   - An integer conversion out of range gives 0x80000000 on x86 and
  *     saturates on ARM.
+ * A host with FEAT_AFP answers the first three as x86 does (X86pA64Vectors.
+ * x86_math), and one instruction is then one instruction. On another the
+ * inline path tests the result for a NaN, and a block's cold tail runs the
+ * instruction's semantics owner (jit_call_forms.h) instead.
  * A form not emitted here is refused by emit_sse and goes to the helper.
  */
 #include "emit_arm64_vector.h"
@@ -21,14 +22,40 @@
 #include "jit_call_forms.h"
 #include "simd.h"
 
-/* V0: the destination's old value. V1: the source. V2: the result. */
-enum { A = 0, B = 1, R = 2, T = 3, U = 4, W = 5 };
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
-/* One cold call: site, five constants and two moves, and the branch back. */
-#define COLD_BYTES 64u
+/* Scratch: a source from memory, a result, and three more. */
+enum { B = 1, R = 2, T = 3, U = 4, W = 5 };
 
-static int32_t xmm_off(const X86pOperand *o) {
-  return (int32_t)offsetof(X86pCpu, xmm) + o->reg * 16;
+/* One cold call at its widest: the XMM registers stored and loaded around it,
+   the operand's address, two words of constants, the CPU, the guest's
+   registers stored and loaded, and the branch back. */
+#define COLD_BYTES 144u
+
+static X86pA64MathUse math_use = kA64MathInLoops;
+
+void x86p_a64_use_x86_math(X86pA64MathUse use) {
+  math_use = use;
+}
+
+X86pA64MathUse x86p_a64_x86_math_use(void) {
+  return x86p_a64_x86_math_available() ? math_use : kA64MathNever;
+}
+
+int x86p_a64_x86_math_available(void) {
+#if defined(__aarch64__) && defined(__linux__)
+  return (getauxval(AT_HWCAP2) >> 20) & 1u; /* HWCAP2_AFP */
+#elif defined(__aarch64__) && defined(__APPLE__)
+  int has = 0;
+  size_t size = sizeof has;
+  return sysctlbyname("hw.optional.arm.FEAT_AFP", &has, &size, NULL, 0) == 0 && has;
+#else
+  return 0;
+#endif
 }
 
 static int is_xmm(const X86pOperand *o) {
@@ -47,30 +74,46 @@ static void op3(BlockCtx *c, uint32_t word, unsigned rd, unsigned rn, unsigned r
   x86p_a64_emit_vector(c->e, word, rd, rn, rm);
 }
 
-static void load_xmm(BlockCtx *c, unsigned v, const X86pOperand *o) {
-  x86p_a64_emit_load_v(c->e, 16u, v, CPU_REG, xmm_off(o));
+/* The V register holding a guest register's value. */
+static unsigned held(BlockCtx *c, const X86pOperand *o) {
+  return x86p_a64_emit_vector_read(c->e, (unsigned)o->reg);
 }
 
-static void store_xmm(BlockCtx *c, const X86pOperand *o, unsigned v) {
-  x86p_a64_emit_store_v(c->e, 16u, CPU_REG, xmm_off(o), v);
+/* The V register to write a guest register's new value to, once everything
+   that reads the old one is emitted; then `wrote`. */
+static unsigned target(const X86pOperand *o) {
+  return x86p_a64_vector_register((unsigned)o->reg);
 }
 
-/* `v` = the source: a whole register, or the bytes the instruction reads. */
-static void load_source(BlockCtx *c, unsigned v, const X86pInsn *insn, uint32_t pc) {
+static void wrote(BlockCtx *c, const X86pOperand *o) {
+  x86p_a64_emit_vector_wrote(c->e, (unsigned)o->reg);
+}
+
+static void set_xmm(BlockCtx *c, const X86pOperand *o, unsigned v) {
+  x86p_a64_emit_mov_q_q(c->e, target(o), v);
+  wrote(c, o);
+}
+
+/* The V register holding the source, which is not to be written: the guest
+   register's own, or `scratch` with the bytes the instruction reads. */
+static unsigned source(BlockCtx *c, unsigned scratch, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *s = &insn->operand[1];
   if (s->kind == kX86pOperandMem) {
     const unsigned bytes = x86p_simd_memory_bytes(insn);
     emit_mem_prepare_w(c, s, pc, (int)bytes);
-    x86p_a64_emit_load_v(c->e, bytes, v, HOSTPTR_REG, 0);
-  } else if (s->kind == kX86pOperandReg) {
-    x86p_a64_emit_load_v(c->e, 4u, v, CPU_REG, reg_off(s->reg));
-  } else {
-    load_xmm(c, v, s);
+    x86p_a64_emit_load_v(c->e, bytes, scratch, HOSTPTR_REG, 0);
+    return scratch;
   }
+  if (s->kind == kX86pOperandReg) {
+    x86p_a64_emit_load_v(c->e, 4u, scratch, CPU_REG, reg_off(s->reg));
+    return scratch;
+  }
+  return held(c, s);
 }
 
-/* `site` leaves for the instruction's helper, which returns to here. */
-static void cold_call(BlockCtx *c, const X86pInsn *insn, X86pA64EmitSite site) {
+/* `site` leaves for the instruction's helper, which returns to here; `dirty` is
+   X86pA64Vectors.dirty at the branch. */
+static void cold_call(BlockCtx *c, const X86pInsn *insn, X86pA64EmitSite site, uint8_t dirty) {
   const X86pSimdCallShape call = x86p_jit_simd_call_shape(insn);
   X86pA64ColdSimd *cold = &c->cold_simd[c->ncold_simd++];
   cold->site = site;
@@ -78,6 +121,8 @@ static void cold_call(BlockCtx *c, const X86pInsn *insn, X86pA64EmitSite site) {
   cold->shape = call.shape;
   cold->immediate = call.immediate;
   cold->memory = call.memory != NULL;
+  cold->dirty = dirty;
+  cold->valid = c->e->vectors.valid;
   c->tail_reserve += COLD_BYTES;
 }
 
@@ -98,9 +143,13 @@ void emit_sse_tail(BlockCtx *c) {
     x86p_a64_emit_mov_w_imm32(c->e, kA64X2, cold->shape);
     x86p_a64_emit_mov_w_imm32(c->e, kA64X3, cold->immediate);
     x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
-    emit_call(c->e, (void *)&x86p_jit_simd_call);
+    c->e->vectors.dirty = cold->dirty;
+    c->e->vectors.valid = cold->valid;
+    emit_cpu_call(c->e, (void *)&x86p_jit_simd_call);
     x86p_a64_emit_bind_to(c->e, x86p_a64_emit_b(c->e), cold->resume);
   }
+  c->e->vectors.dirty = 0;
+  c->e->vectors.valid = 0;
 }
 
 /* ---- arithmetic ------------------------------------------------------------ */
@@ -139,6 +188,11 @@ static int arithmetic_of(X86pSimdOp op, Arithmetic *out) {
 #undef FAMILY
 }
 
+int sse_is_arithmetic(X86pSimdOp op) {
+  Arithmetic how;
+  return arithmetic_of(op, &how);
+}
+
 /* A branch taken when a lane of R is a NaN. */
 static X86pA64EmitSite branch_on_nan(BlockCtx *c, Shape shape) {
   if (shape == kSs || shape == kSd) {
@@ -151,63 +205,78 @@ static X86pA64EmitSite branch_on_nan(BlockCtx *c, Shape shape) {
   return x86p_a64_emit_cbz_w(c->e, kA64X0);
 }
 
-/* R into the destination: all of it, or its low lane over A's others. */
+/* R into the destination: all of it, or its low lane. */
 static void store_result(BlockCtx *c, const X86pInsn *insn, Shape shape) {
+  const X86pOperand *d = &insn->operand[0];
   if (shape == kSs || shape == kSd) {
-    x86p_a64_emit_insert_lane(c->e, shape == kSs ? 2u : 3u, A, 0u, R, 0u);
-    store_xmm(c, &insn->operand[0], A);
+    x86p_a64_emit_insert_lane(c->e, shape == kSs ? 2u : 3u, held(c, d), 0u, R, 0u);
+    wrote(c, d);
   } else {
-    store_xmm(c, &insn->operand[0], R);
+    set_xmm(c, d, R);
   }
 }
 
 static void emit_arithmetic(BlockCtx *c, const X86pInsn *insn, const Arithmetic *how, uint32_t pc) {
-  load_source(c, B, insn, pc);
-  if (!how->unary || how->shape == kSs || how->shape == kSd) {
-    load_xmm(c, A, &insn->operand[0]);
+  const X86pOperand *d = &insn->operand[0];
+  const int scalar = how->shape == kSs || how->shape == kSd;
+  const unsigned b = source(c, B, insn, pc);
+  const unsigned a = !how->unary || scalar ? held(c, d) : 0u;
+  const unsigned rn = how->unary ? b : a, rm = how->unary ? 0u : b;
+  if (c->e->vectors.x86_math) {
+    op3(c, how->word, target(d), rn, rm);
+    wrote(c, d);
+    return;
   }
-  if (how->unary) {
-    op3(c, how->word, R, B, 0u);
-  } else {
-    op3(c, how->word, R, A, B);
-  }
+  op3(c, how->word, R, rn, rm);
   const X86pA64EmitSite nan = branch_on_nan(c, how->shape);
+  const uint8_t dirty = c->e->vectors.dirty;
   store_result(c, insn, how->shape);
-  cold_call(c, insn, nan);
+  cold_call(c, insn, nan, dirty);
 }
 
 /* a < b ? a : b, and a > b ? a : b. */
 static int emit_min_max(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
+  const X86pOperand *d = &insn->operand[0];
   Shape shape;
+  uint32_t word;
   int max = 0;
   switch ((X86pSimdOp)insn->simd) {
   case kX86pSimdMaxps:
     max = 1; /* fall through */
   case kX86pSimdMinps:
     shape = kPs;
+    word = max ? kA64VFmax4s : kA64VFmin4s;
     break;
   case kX86pSimdMaxpd:
     max = 1; /* fall through */
   case kX86pSimdMinpd:
     shape = kPd;
+    word = max ? kA64VFmax2d : kA64VFmin2d;
     break;
   case kX86pSimdMaxss:
     max = 1; /* fall through */
   case kX86pSimdMinss:
     shape = kSs;
+    word = max ? kA64VFmaxS : kA64VFminS;
     break;
   case kX86pSimdMaxsd:
     max = 1; /* fall through */
   case kX86pSimdMinsd:
     shape = kSd;
+    word = max ? kA64VFmaxD : kA64VFminD;
     break;
   default:
     return 0;
   }
-  load_source(c, B, insn, pc);
-  load_xmm(c, A, &insn->operand[0]);
-  op3(c, shape == kPs || shape == kSs ? kA64VFcmgt4s : kA64VFcmgt2d, R, max ? A : B, max ? B : A);
-  op3(c, kA64VBsl, R, A, B);
+  const unsigned b = source(c, B, insn, pc);
+  const unsigned a = held(c, d);
+  if (c->e->vectors.x86_math) {
+    op3(c, word, target(d), a, b);
+    wrote(c, d);
+    return 1;
+  }
+  op3(c, shape == kPs || shape == kSs ? kA64VFcmgt4s : kA64VFcmgt2d, R, max ? a : b, max ? b : a);
+  op3(c, kA64VBsl, R, a, b);
   store_result(c, insn, shape);
   return 1;
 }
@@ -233,21 +302,21 @@ static int emit_compare(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const int single = shape == kPs || shape == kSs;
   const uint32_t equal = single ? kA64VFcmeq4s : kA64VFcmeq2d;
   const unsigned predicate = insn->operand[2].imm & 7u;
-  load_source(c, B, insn, pc);
-  load_xmm(c, A, &insn->operand[0]);
+  const unsigned b = source(c, B, insn, pc);
+  const unsigned a = held(c, &insn->operand[0]);
   switch (predicate & 3u) {
   case 0: /* EQ, NEQ */
-    op3(c, equal, R, A, B);
+    op3(c, equal, R, a, b);
     break;
   case 1: /* LT, NLT */
-    op3(c, single ? kA64VFcmgt4s : kA64VFcmgt2d, R, B, A);
+    op3(c, single ? kA64VFcmgt4s : kA64VFcmgt2d, R, b, a);
     break;
   case 2: /* LE, NLE */
-    op3(c, single ? kA64VFcmge4s : kA64VFcmge2d, R, B, A);
+    op3(c, single ? kA64VFcmge4s : kA64VFcmge2d, R, b, a);
     break;
   default: /* UNORD, ORD: both operands equal themselves */
-    op3(c, equal, R, A, A);
-    op3(c, equal, T, B, B);
+    op3(c, equal, R, a, a);
+    op3(c, equal, T, b, b);
     op3(c, kA64VAnd, R, R, T);
     break;
   }
@@ -261,9 +330,9 @@ static int emit_compare(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
 /* COMISS and its three relatives. */
 static void emit_compare_flags(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const int single = insn->simd == kX86pSimdComiss || insn->simd == kX86pSimdUcomiss;
-  load_source(c, B, insn, pc);
-  load_xmm(c, A, &insn->operand[0]);
-  op3(c, single ? kA64VFcmpS : kA64VFcmpD, 0u, A, B);
+  const unsigned b = source(c, B, insn, pc);
+  const unsigned a = held(c, &insn->operand[0]);
+  op3(c, single ? kA64VFcmpS : kA64VFcmpD, 0u, a, b);
   emit_record_compare(c);
 }
 
@@ -282,9 +351,12 @@ static void emit_reciprocal(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pSimdOp op = (X86pSimdOp)insn->simd;
   const Shape shape = op == kX86pSimdRcpss || op == kX86pSimdRsqrtss ? kSs : kPs;
   const int root = op == kX86pSimdRsqrtps || op == kX86pSimdRsqrtss;
-  load_source(c, B, insn, pc);
+  const unsigned from = source(c, B, insn, pc);
+  if (from != B) {
+    x86p_a64_emit_mov_q_q(c->e, B, from);
+  }
   if (shape == kSs) {
-    load_xmm(c, A, &insn->operand[0]);
+    (void)held(c, &insn->operand[0]);
   }
   op3(c, kA64VMovi4sSign, U, 0u, 0u);
   op3(c, kA64VMovi4sLeastNormal, W, 0u, 0u);
@@ -294,24 +366,32 @@ static void emit_reciprocal(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   }
   op3(c, kA64VFmov4sOne, T, 0u, 0u);
   op3(c, shape == kSs ? kA64VFdivS : kA64VFdiv4s, R, T, B);
+  if (c->e->vectors.x86_math) {
+    if (!root) {
+      drop_denormals(c, R);
+    }
+    store_result(c, insn, shape);
+    return;
+  }
   const X86pA64EmitSite nan = branch_on_nan(c, shape);
+  const uint8_t dirty = c->e->vectors.dirty;
   if (!root) {
     drop_denormals(c, R);
   }
   store_result(c, insn, shape);
-  cold_call(c, insn, nan);
+  cold_call(c, insn, nan, dirty);
 }
 
 /* ---- conversions ------------------------------------------------------------ */
 
 /* W0 = X0 when it is an int32 and the source was no NaN, else 0x80000000. */
 static void emit_to_gpr(BlockCtx *c, const X86pInsn *insn, uint32_t word, int single, uint32_t pc) {
-  load_source(c, B, insn, pc);
-  op3(c, word, kA64X0, B, 0u);
+  const unsigned b = source(c, B, insn, pc);
+  op3(c, word, kA64X0, b, 0u);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X1, UINT32_C(0x80000000));
   op3(c, (uint32_t)kA64VCmpXWsxtw, 31u, kA64X0, kA64X0);
   x86p_a64_emit_csel_w(c->e, kA64CondEq, kA64X0, kA64X0, kA64X1);
-  op3(c, single ? kA64VFcmpS : kA64VFcmpD, 0u, B, B);
+  op3(c, single ? kA64VFcmpS : kA64VFcmpD, 0u, b, b);
   x86p_a64_emit_csel_w(c->e, kA64CondVc, kA64X0, kA64X0, kA64X1);
   x86p_a64_emit_store32(c->e, CPU_REG, reg_off(insn->operand[0].reg), kA64X0);
 }
@@ -319,6 +399,7 @@ static void emit_to_gpr(BlockCtx *c, const X86pInsn *insn, uint32_t word, int si
 static int emit_conversion(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0];
   uint32_t word;
+  unsigned b;
   Shape shape = kPs;
   switch ((X86pSimdOp)insn->simd) {
   case kX86pSimdCvtss2si:
@@ -343,29 +424,29 @@ static int emit_conversion(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   case kX86pSimdCvttps2dq:
     /* A lane at 2^31 or above, or a NaN, fails the compare. Below -2^31 the
        saturated value is 0x80000000 already. */
-    load_source(c, B, insn, pc);
-    op3(c, insn->simd == kX86pSimdCvttps2dq ? kA64VFcvtzs4s : kA64VFcvtns4s, T, B, 0u);
+    b = source(c, B, insn, pc);
+    op3(c, insn->simd == kX86pSimdCvttps2dq ? kA64VFcvtzs4s : kA64VFcvtns4s, T, b, 0u);
     op3(c, kA64VMovi4s2Pow31, R, 0u, 0u);
-    op3(c, kA64VFcmgt4s, R, R, B);
+    op3(c, kA64VFcmgt4s, R, R, b);
     op3(c, kA64VMovi4sSign, U, 0u, 0u);
     op3(c, kA64VBsl, R, T, U);
-    store_xmm(c, d, R);
+    set_xmm(c, d, R);
     return 1;
   case kX86pSimdCvtpd2dq:
   case kX86pSimdCvttpd2dq:
     /* A 64-bit integer that is its own low half sign-extended, of a lane that
        is no NaN, is the answer; the last narrowing clears the upper half. */
-    load_source(c, B, insn, pc);
-    op3(c, insn->simd == kX86pSimdCvttpd2dq ? kA64VFcvtzs2d : kA64VFcvtns2d, T, B, 0u);
+    b = source(c, B, insn, pc);
+    op3(c, insn->simd == kX86pSimdCvttpd2dq ? kA64VFcvtzs2d : kA64VFcvtns2d, T, b, 0u);
     op3(c, kA64VXtn2s, R, T, 0u);
     op3(c, kA64VSxtl2d, R, R, 0u);
     op3(c, x86p_a64_vector_size(kA64VCmeq, 3u), R, R, T);
-    op3(c, kA64VFcmeq2d, W, B, B);
+    op3(c, kA64VFcmeq2d, W, b, b);
     op3(c, kA64VAnd, R, R, W);
     op3(c, kA64VMovi4sSign, U, 0u, 0u);
     op3(c, kA64VBsl, R, T, U);
-    op3(c, kA64VXtn2s, R, R, 0u);
-    store_xmm(c, d, R);
+    op3(c, kA64VXtn2s, target(d), R, 0u);
+    wrote(c, d);
     return 1;
   case kX86pSimdCvtsi2ss:
   case kX86pSimdCvtsi2sd: {
@@ -377,8 +458,12 @@ static int emit_conversion(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     } else {
       x86p_a64_emit_load32(c->e, kA64X0, CPU_REG, reg_off(s->reg));
     }
+    if (c->e->vectors.x86_math) {
+      op3(c, single ? kA64VScvtfSW : kA64VScvtfDW, held(c, d), kA64X0, 0u);
+      wrote(c, d);
+      return 1;
+    }
     op3(c, single ? kA64VScvtfSW : kA64VScvtfDW, R, kA64X0, 0u);
-    load_xmm(c, A, d);
     store_result(c, insn, single ? kSs : kSd);
     return 1;
   }
@@ -392,10 +477,9 @@ static int emit_conversion(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     word = kA64VFcvtn2s;
     break;
   case kX86pSimdCvtdq2pd:
-    load_source(c, B, insn, pc);
-    op3(c, kA64VSxtl2d, B, B, 0u);
-    op3(c, kA64VScvtf2d, R, B, 0u);
-    store_xmm(c, d, R);
+    op3(c, kA64VSxtl2d, T, source(c, B, insn, pc), 0u);
+    op3(c, kA64VScvtf2d, target(d), T, 0u);
+    wrote(c, d);
     return 1;
   case kX86pSimdCvtss2sd:
     word = kA64VFcvtDS;
@@ -409,11 +493,16 @@ static int emit_conversion(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     return 0;
   }
   /* A NaN keeps its payload and is quieted, as on x86. */
-  load_source(c, B, insn, pc);
-  op3(c, word, R, B, 0u);
-  if (shape != kPs) {
-    load_xmm(c, A, d);
+  b = source(c, B, insn, pc);
+  if (shape == kPs || c->e->vectors.x86_math) {
+    if (shape != kPs) {
+      (void)held(c, d);
+    }
+    op3(c, word, target(d), b, 0u);
+    wrote(c, d);
+    return 1;
   }
+  op3(c, word, R, b, 0u);
   store_result(c, insn, shape);
   return 1;
 }
@@ -441,20 +530,20 @@ static int emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     const unsigned half = op == kX86pSimdMovhps;
     if (is_memory(d) && is_xmm(s)) {
       emit_mem_prepare_w(c, d, pc, 8);
-      load_xmm(c, B, s);
+      unsigned from = held(c, s);
       if (half) {
-        x86p_a64_emit_dup_lane(c->e, 3u, B, B, 1u);
+        x86p_a64_emit_dup_lane(c->e, 3u, B, from, 1u);
+        from = B;
       }
-      x86p_a64_emit_store_v(c->e, 8u, HOSTPTR_REG, 0, B);
+      x86p_a64_emit_store_v(c->e, 8u, HOSTPTR_REG, 0, from);
       return 1;
     }
     if (!is_xmm(d) || !is_memory(s)) {
       return 0;
     }
-    load_source(c, B, insn, pc);
-    load_xmm(c, A, d);
-    x86p_a64_emit_insert_lane(c->e, 3u, A, half, B, 0u);
-    store_xmm(c, d, A);
+    const unsigned from = source(c, B, insn, pc);
+    x86p_a64_emit_insert_lane(c->e, 3u, held(c, d), half, from, 0u);
+    wrote(c, d);
     return 1;
   }
   case kX86pSimdMovhlps:
@@ -463,10 +552,9 @@ static int emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     if (!is_xmm(d) || !is_xmm(s)) {
       return 0;
     }
-    load_xmm(c, B, s);
-    load_xmm(c, A, d);
-    x86p_a64_emit_insert_lane(c->e, 3u, A, high, B, !high);
-    store_xmm(c, d, A);
+    const unsigned from = held(c, s);
+    x86p_a64_emit_insert_lane(c->e, 3u, held(c, d), high, from, !high);
+    wrote(c, d);
     return 1;
   }
   default:
@@ -476,11 +564,11 @@ static int emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     if (is_memory(d)) {
       emit_mem_prepare_w(c, d, pc, (int)bytes);
     }
-    load_xmm(c, B, s);
+    const unsigned from = held(c, s);
     if (is_memory(d)) {
-      x86p_a64_emit_store_v(c->e, bytes, HOSTPTR_REG, 0, B);
+      x86p_a64_emit_store_v(c->e, bytes, HOSTPTR_REG, 0, from);
     } else {
-      x86p_a64_emit_store_v(c->e, 4u, CPU_REG, reg_off(d->reg), B);
+      x86p_a64_emit_store_v(c->e, 4u, CPU_REG, reg_off(d->reg), from);
     }
     return 1;
   }
@@ -488,29 +576,25 @@ static int emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     return 0;
   }
   if (is_memory(s) || (op == kX86pSimdMovd && is_gpr(s))) {
-    load_source(c, B, insn, pc); /* the rest of the register is cleared */
-    store_xmm(c, d, B);
+    (void)source(c, target(d), insn, pc); /* the rest of the register is cleared */
+    wrote(c, d);
     return 1;
   }
-  if (!is_xmm(s)) {
+  if (!is_xmm(s) || op == kX86pSimdMovd) {
     return 0;
   }
+  const unsigned from = held(c, s);
   if (op == kX86pSimdMovaps) {
-    load_xmm(c, B, s);
-    store_xmm(c, d, B);
+    set_xmm(c, d, from);
     return 1;
   }
   if (op == kX86pSimdMovq) {
-    x86p_a64_emit_load_v(c->e, 8u, B, CPU_REG, xmm_off(s));
-    store_xmm(c, d, B);
+    op3(c, kA64VMovLow, target(d), from, from);
+    wrote(c, d);
     return 1;
   }
-  if (op == kX86pSimdMovd) {
-    return 0;
-  }
-  load_xmm(c, R, s);
-  load_xmm(c, A, d);
-  store_result(c, insn, op == kX86pSimdMovss ? kSs : kSd);
+  x86p_a64_emit_insert_lane(c->e, op == kX86pSimdMovss ? 2u : 3u, held(c, d), 0u, from, 0u);
+  wrote(c, d);
   return 1;
 }
 
@@ -521,78 +605,110 @@ static int emit_sign_mask(BlockCtx *c, const X86pInsn *insn) {
     return 0;
   }
   const int single = insn->simd == kX86pSimdMovmskps;
-  load_xmm(c, B, s);
+  op3(c, single ? kA64VUshr4sBy31 : kA64VUshr2dBy63, T, held(c, s), 0u);
   if (single) {
-    op3(c, kA64VUshr4sBy31, B, B, 0u);
-    op3(c, kA64VUsra2dBy31, B, B, 0u);
-  } else {
-    op3(c, kA64VUshr2dBy63, B, B, 0u);
+    op3(c, kA64VUsra2dBy31, T, T, 0u);
   }
-  x86p_a64_emit_fmov_w_s(c->e, kA64X0, B);
-  op3(c, kA64VUmovWS2, kA64X1, B, 0u);
+  x86p_a64_emit_fmov_w_s(c->e, kA64X0, T);
+  op3(c, kA64VUmovWS2, kA64X1, T, 0u);
   x86p_a64_emit_alu_w_w_lsl(c->e, kA64Orr, kA64X0, kA64X0, kA64X1, single ? 2u : 1u);
   x86p_a64_emit_store32(c->e, CPU_REG, reg_off(d->reg), kA64X0);
   return 1;
 }
 
-/* Two lanes of A and two of B, by a two-bit selector each. */
-static void emit_select_lanes(BlockCtx *c, unsigned low, unsigned high, unsigned selector) {
-  if (low == high && selector == (selector & 3u) * 0x55u) {
-    x86p_a64_emit_dup_lane(c->e, 2u, R, low, selector & 3u);
+/* D = two lanes of `low` and two of `high`, by a two-bit selector each. */
+static void emit_select_lanes(BlockCtx *c, const X86pOperand *d, unsigned low, unsigned high, unsigned selector) {
+  const unsigned to = target(d);
+  uint32_t word = 0u;
+  switch (selector) {
+  case 0x44:
+    word = x86p_a64_vector_size(kA64VZip1, 3u);
+    break;
+  case 0xEE:
+    word = x86p_a64_vector_size(kA64VZip2, 3u);
+    break;
+  case 0x88:
+    word = x86p_a64_vector_size(kA64VUzp1, 2u);
+    break;
+  case 0xDD:
+    word = x86p_a64_vector_size(kA64VUzp2, 2u);
+    break;
+  case 0x4E: /* the upper half of one and the lower half of the other */
+    word = (uint32_t)kA64VExt | (8u << 11);
+    break;
+  default:
+    break;
+  }
+  if (!word && low == high) {
+    if (selector == (selector & 3u) * 0x55u) {
+      x86p_a64_emit_dup_lane(c->e, 2u, to, low, selector & 3u);
+      wrote(c, d);
+      return;
+    }
+    word = selector == 0xA0u   ? x86p_a64_vector_size(kA64VTrn1, 2u)
+           : selector == 0xF5u ? x86p_a64_vector_size(kA64VTrn2, 2u)
+           : selector == 0x50u ? x86p_a64_vector_size(kA64VZip1, 2u)
+           : selector == 0xFAu ? x86p_a64_vector_size(kA64VZip2, 2u)
+                               : 0u;
+    if (selector == 0xB1u) {
+      op3(c, kA64VRev644s, to, low, 0u);
+      wrote(c, d);
+      return;
+    }
+  }
+  if (word) {
+    op3(c, word, to, low, high);
+    wrote(c, d);
     return;
   }
   x86p_a64_emit_dup_lane(c->e, 2u, R, low, selector & 3u);
   for (unsigned lane = 1; lane < 4u; lane++) {
     x86p_a64_emit_insert_lane(c->e, 2u, R, lane, lane < 2u ? low : high, (selector >> (2u * lane)) & 3u);
   }
+  set_xmm(c, d, R);
 }
 
 static int emit_shuffle(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0];
   const unsigned selector = insn->operand[2].imm & 0xFFu;
+  unsigned b;
   switch ((X86pSimdOp)insn->simd) {
-  case kX86pSimdShufps: {
-    const int same = is_xmm(&insn->operand[1]) && insn->operand[1].reg == d->reg;
-    load_source(c, B, insn, pc);
-    if (!same) {
-      load_xmm(c, A, d);
-    }
-    emit_select_lanes(c, same ? B : A, B, selector);
-    break;
-  }
+  case kX86pSimdShufps:
+    b = source(c, B, insn, pc);
+    emit_select_lanes(c, d, held(c, d), b, selector);
+    return 1;
   case kX86pSimdPshufd:
-    load_source(c, B, insn, pc);
-    emit_select_lanes(c, B, B, selector);
-    break;
+    b = source(c, B, insn, pc);
+    emit_select_lanes(c, d, b, b, selector);
+    return 1;
   case kX86pSimdShufpd:
-    load_source(c, B, insn, pc);
-    load_xmm(c, A, d);
-    x86p_a64_emit_dup_lane(c->e, 3u, R, A, selector & 1u);
-    x86p_a64_emit_insert_lane(c->e, 3u, R, 1u, B, (selector >> 1) & 1u);
+    b = source(c, B, insn, pc);
+    x86p_a64_emit_dup_lane(c->e, 3u, R, held(c, d), selector & 1u);
+    x86p_a64_emit_insert_lane(c->e, 3u, R, 1u, b, (selector >> 1) & 1u);
     break;
   case kX86pSimdPshuflw:
   case kX86pSimdPshufhw: {
     const unsigned first = insn->simd == kX86pSimdPshufhw ? 4u : 0u;
-    load_source(c, B, insn, pc);
-    x86p_a64_emit_mov_q_q(c->e, R, B);
+    b = source(c, B, insn, pc);
+    x86p_a64_emit_mov_q_q(c->e, R, b);
     for (unsigned lane = 0; lane < 4u; lane++) {
-      x86p_a64_emit_insert_lane(c->e, 1u, R, first + lane, B, first + ((selector >> (2u * lane)) & 3u));
+      x86p_a64_emit_insert_lane(c->e, 1u, R, first + lane, b, first + ((selector >> (2u * lane)) & 3u));
     }
     break;
   }
   default:
     return 0;
   }
-  store_xmm(c, d, R);
+  set_xmm(c, d, R);
   return 1;
 }
 
-/* ---- lanes and bits: R = op(A, B) in one or two instructions ----------------- */
+/* ---- lanes and bits: d = op(d, s) in one or two instructions ----------------- */
 
 typedef struct Lanes {
   uint32_t word;
-  uint32_t second; /* a narrowing's upper half, taken from B */
-  uint8_t swapped; /* op(B, A) */
+  uint32_t second; /* a narrowing's upper half, taken from s */
+  uint8_t swapped; /* op(s, d) */
 } Lanes;
 
 static int lanes_of(X86pSimdOp op, Lanes *out) {
@@ -663,31 +779,32 @@ static int emit_lanes(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   Lanes how;
   if (insn->simd == kX86pSimdPmaddwd) {
-    load_source(c, B, insn, pc);
-    load_xmm(c, A, d);
-    op3(c, kA64VSmull4s, R, A, B);
-    op3(c, kA64VSmull24s, T, A, B);
-    op3(c, kA64VAddp4s, R, R, T);
-    store_xmm(c, d, R);
+    const unsigned by = source(c, B, insn, pc);
+    const unsigned from = held(c, d);
+    op3(c, kA64VSmull4s, R, from, by);
+    op3(c, kA64VSmull24s, T, from, by);
+    op3(c, kA64VAddp4s, target(d), R, T);
+    wrote(c, d);
     return 1;
   }
   if (!lanes_of((X86pSimdOp)insn->simd, &how)) {
     return 0;
   }
   if ((insn->simd == kX86pSimdXorps || insn->simd == kX86pSimdPxor) && is_xmm(s) && s->reg == d->reg) {
-    op3(c, kA64VMoviZero, R, 0u, 0u);
-    store_xmm(c, d, R);
+    op3(c, kA64VMoviZero, target(d), 0u, 0u);
+    wrote(c, d);
     return 1;
   }
-  load_source(c, B, insn, pc);
-  load_xmm(c, A, d);
+  const unsigned b = source(c, B, insn, pc);
+  const unsigned a = held(c, d);
   if (how.second) {
-    op3(c, how.word, R, A, 0u);
-    op3(c, how.second, R, B, 0u);
-  } else {
-    op3(c, how.word, R, how.swapped ? B : A, how.swapped ? A : B);
+    op3(c, how.word, R, a, 0u);
+    op3(c, how.second, R, b, 0u);
+    set_xmm(c, d, R);
+    return 1;
   }
-  store_xmm(c, d, R);
+  op3(c, how.word, target(d), how.swapped ? b : a, how.swapped ? a : b);
+  wrote(c, d);
   return 1;
 }
 
@@ -700,15 +817,16 @@ static int emit_shift(BlockCtx *c, const X86pInsn *insn) {
   switch ((X86pSimdOp)insn->simd) {
   case kX86pSimdPslldq:
   case kX86pSimdPsrldq:
-    load_xmm(c, A, d);
-    op3(c, kA64VMoviZero, B, 0u, 0u);
     if (count >= 16u) {
-      store_xmm(c, d, B);
+      op3(c, kA64VMoviZero, target(d), 0u, 0u);
+      wrote(c, d);
     } else if (count != 0u) {
       const int left = insn->simd == kX86pSimdPslldq;
       const uint32_t from = left ? 16u - count : count;
-      op3(c, (uint32_t)kA64VExt | (from << 11), R, left ? B : A, left ? A : B);
-      store_xmm(c, d, R);
+      const unsigned a = held(c, d);
+      op3(c, kA64VMoviZero, B, 0u, 0u);
+      op3(c, (uint32_t)kA64VExt | (from << 11), target(d), left ? B : a, left ? a : B);
+      wrote(c, d);
     }
     return 1;
   case kX86pSimdPsllw:
@@ -736,12 +854,11 @@ static int emit_shift(BlockCtx *c, const X86pInsn *insn) {
     return 1;
   }
   if (count >= width && op != kA64VSshr) {
-    op3(c, kA64VMoviZero, R, 0u, 0u);
+    op3(c, kA64VMoviZero, target(d), 0u, 0u);
   } else {
-    load_xmm(c, A, d);
-    x86p_a64_emit_vector_shift(c->e, op, size, R, A, count > width ? width : count);
+    x86p_a64_emit_vector_shift(c->e, op, size, target(d), held(c, d), count > width ? width : count);
   }
-  store_xmm(c, d, R);
+  wrote(c, d);
   return 1;
 }
 
@@ -749,6 +866,9 @@ int emit_sse(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *d = &insn->operand[0], *s = &insn->operand[1];
   const X86pSimdOp op = (X86pSimdOp)insn->simd;
   Arithmetic how;
+  if (op == kX86pSimdPrefetch) {
+    return 1; /* a hint: no result, no fault, nothing to emit */
+  }
   if (insn->operands < 2) {
     return 0;
   }

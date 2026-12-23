@@ -19,7 +19,8 @@
  * eight argument/scratch registers (X0..X7) it never assigns a role to, so
  * argument setup does not itself overwrite role registers. X10..X15 remain
  * caller-saved under AAPCS64 and must be dead or recomputed across a helper
- * call; only CPU_REG=X19 is callee-saved. See jit_arm64_internal.h.
+ * call; CPU_REG, MEM_BASE_REG and the guest's registers are callee-saved. See
+ * jit_arm64_internal.h.
  */
 #include "jit_x64.h"
 
@@ -27,6 +28,7 @@
 #include "cond.h"
 #include "decode.h"
 #include "emit_arm64.h"
+#include "emit_arm64_vector.h"
 #include "flags.h"
 #include "jit_arm64_cond.h"
 #include "jit_arm64_integer.h"
@@ -302,318 +304,25 @@ static int can_emit(const X86pInsn *insn) {
   }
 }
 
-/* ---- guest memory ---------------------------------------------------------
- * base + index*scale + disp, WITHOUT the segment base -- what LEA computes. */
-static unsigned scale_shift(uint8_t scale) {
-  switch (scale) {
-  case 2:
-    return 1u;
-  case 4:
-    return 2u;
-  case 8:
-    return 3u;
-  default:
-    return 0u;
-  }
-}
-
-static void load_index(X86pA64Emit *e, X86pA64Reg to, const X86pOperand *o) {
-  if (o->index_low_byte) {
-    x86p_a64_emit_load8_zx(e, to, CPU_REG, reg_off(o->index));
-  } else {
-    x86p_a64_emit_load32(e, to, CPU_REG, reg_off(o->index));
-  }
-}
-
-static void emit_address_parts(X86pA64Emit *e, const X86pOperand *o) {
-  const unsigned shift = scale_shift(o->scale);
-  if (o->base >= 0) {
-    x86p_a64_emit_load32(e, EA_REG, CPU_REG, reg_off(o->base));
-    if (o->index >= 0) {
-      load_index(e, ADDR_TMP, o);
-      x86p_a64_emit_alu_w_w_lsl(e, kA64Add, EA_REG, EA_REG, ADDR_TMP, shift);
-    }
-  } else if (o->index >= 0) {
-    load_index(e, EA_REG, o);
-    if (shift) {
-      x86p_a64_emit_shl_w_imm(e, EA_REG, (uint8_t)shift);
-    }
-  } else {
-    /* An absolute address is the displacement alone. */
-    x86p_a64_emit_mov_w_imm32(e, EA_REG, (uint32_t)o->disp);
-    return;
-  }
-  if (o->disp != 0) {
-    x86p_a64_emit_alu_w_imm(e, kA64Add, EA_REG, (uint32_t)o->disp);
-  }
-}
-
-/* The linear address an ACCESS uses: the offset plus the segment base (FS/GS
-   only -- see cpu.h on why the flat model is a contract). */
-void emit_effective_address(X86pA64Emit *e, const X86pOperand *o) {
-  emit_address_parts(e, o);
-  if (o->seg == (uint8_t)kX86pSegFs) {
-    x86p_a64_emit_alu_w_mem(e, kA64Add, EA_REG, CPU_REG, (int32_t)offsetof(X86pCpu, fs_base));
-  } else if (o->seg == (uint8_t)kX86pSegGs) {
-    x86p_a64_emit_alu_w_mem(e, kA64Add, EA_REG, CPU_REG, (int32_t)offsetof(X86pCpu, gs_base));
-  }
-}
-
-/*
- * A span covering the whole space from guest 0 with a guard above it needs no
- * check for an access the guard is wide enough to catch -- jit_x64_mem.c's
- * plan_is_guarded, the same rule: no address lies outside the span, and the
- * only overrun lands on the guard, which the host VM faults as it faults every
- * unmapped page inside the span.
- */
-static int plan_is_guarded(const MemPlan *plan, int w) {
-  return plan->lo == 0u && plan->size == UINT32_MAX && (uint32_t)w <= plan->guard_above;
-}
-
-/* The register holding the offset into the mapping, EA - lo: the address
-   itself when lo is 0, which the 32-bit write that formed it zero-extended. */
-static X86pA64Reg plan_offset_reg(const MemPlan *plan) {
-  return plan->lo == 0u ? EA_REG : ADDR_TMP;
-}
-
-/*
- * Bounds-check EA_REG, leaving the offset in plan_offset_reg.
- *
- * ONE unsigned compare covers both ends, exactly as jit_x64.c's -- CondHi
- * ("unsigned greater than", the AArch64 name for the same condition x64's
- * `ja` tests here) catches underflow and overflow together.
- */
-static X86pA64EmitSite emit_bounds_check(X86pA64Emit *e, const MemPlan *plan, uint32_t insn_eip, int w) {
-  const X86pA64Reg offset = plan_offset_reg(plan);
-  x86p_a64_emit_mov_w_imm32(e, FAULTPC_REG, insn_eip);
-  if (offset == ADDR_TMP) {
-    x86p_a64_emit_mov_w_w(e, ADDR_TMP, EA_REG);
-    x86p_a64_emit_alu_w_imm(e, kA64Sub, ADDR_TMP, plan->lo);
-  }
-  if (plan->size < (uint32_t)w) {
-    return x86p_a64_emit_b(e);
-  }
-  x86p_a64_emit_cmp_w_imm(e, offset, plan->size - (uint32_t)w);
-  return x86p_a64_emit_bcc(e, kA64CondHi);
-}
-
-/* HOSTPTR_REG = host + (EA - lo), from the base the prologue put in
-   MEM_BASE_REG and the offset zero-extended by the add itself. */
-static void emit_host_pointer(X86pA64Emit *e, const MemPlan *plan) {
-  x86p_a64_emit_add_x_w_uxtw(e, HOSTPTR_REG, MEM_BASE_REG, plan_offset_reg(plan));
-}
-
-/* ---- emitting -------------------------------------------------------------
- * BlockCtx (per-block emission state) lives in jit_arm64_internal.h. */
-
-void note_fault(BlockCtx *c, X86pA64EmitSite site) {
-  if (c->nfaults < sizeof c->faults / sizeof c->faults[0]) {
-    c->faults[c->nfaults++] = site;
-    return;
-  }
-  c->e->overflow = 1;
-}
-
-/* HOSTPTR_REG for the `w`-byte access at EA_REG: bounds-checked, unless the
-   plan is guarded and the host faults the overrun itself. Every guest access
-   goes through here. */
-void emit_checked_host_pointer(BlockCtx *c, uint32_t insn_eip, int w) {
-  if (!plan_is_guarded(&c->plan, w)) {
-    note_fault(c, emit_bounds_check(c->e, &c->plan, insn_eip, w));
-  }
-  emit_host_pointer(c->e, &c->plan);
-}
-
-void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w) {
-  emit_effective_address(c->e, o);
-  emit_checked_host_pointer(c, insn_eip, w);
-}
-
-static void emit_mem_prepare(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip) {
-  emit_mem_prepare_w(c, o, insn_eip, 4);
-}
-
-static void emit_store_imm_w(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t imm, int w) {
-  if (w == 1) {
-    x86p_a64_emit_store8_imm(e, base, disp, (uint8_t)(imm & 0xFFu));
-  } else if (w == 2) {
-    x86p_a64_emit_store16_imm(e, base, disp, (uint16_t)(imm & 0xFFFFu));
-  } else {
-    x86p_a64_emit_store32_imm(e, base, disp, imm);
-  }
-}
-
-/* PUSH / POP: the stack is ordinary guest memory, same fault path and same
-   ordering rules as jit_x64.c -- see there for why. */
-static void emit_lea(BlockCtx *c, const X86pInsn *insn) {
-  emit_address_parts(c->e, &insn->operand[1]);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(insn->operand[0].reg), EA_REG);
-}
-
-static void emit_leave(BlockCtx *c, uint32_t insn_eip) {
-  x86p_a64_emit_load32(c->e, EA_REG, CPU_REG, reg_off(kX86pEbp));
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEsp), EA_REG);
-  emit_checked_host_pointer(c, insn_eip, 4);
-  x86p_a64_emit_load32(c->e, kA64X0, HOSTPTR_REG, 0);
-  x86p_a64_emit_alu_w_imm(c->e, kA64Add, EA_REG, 4u);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEsp), EA_REG);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEbp), kA64X0);
-}
-
-/* Push whatever is in X0. The one implementation of the stack store, shared
-   by PUSH and by CALL's return address. */
-static void emit_push_x0(BlockCtx *c, uint32_t insn_eip) {
-  x86p_a64_emit_load32(c->e, EA_REG, CPU_REG, reg_off(kX86pEsp));
-  x86p_a64_emit_alu_w_imm(c->e, kA64Sub, EA_REG, 4u);
-  emit_checked_host_pointer(c, insn_eip, 4);
-  x86p_a64_emit_store32(c->e, HOSTPTR_REG, 0, kA64X0);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEsp), EA_REG);
-}
-
-static void emit_push(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
-  const X86pOperand *o = &insn->operand[0];
-
-  if (o->kind == kX86pOperandImm) {
-    x86p_a64_emit_mov_w_imm32(c->e, kA64X0, x86p_sign_extend(o->imm, o->size));
-  } else if (o->kind == kX86pOperandMem) {
-    emit_mem_prepare(c, o, insn_eip);
-    x86p_a64_emit_load32(c->e, kA64X0, HOSTPTR_REG, 0);
-  } else {
-    x86p_a64_emit_load32(c->e, kA64X0, CPU_REG, reg_off(o->reg));
-  }
-
-  emit_push_x0(c, insn_eip);
-}
-
-/* Pop whatever is at [ESP] into X0 and advance ESP past it, the one
-   implementation of the stack load shared by POP and POPFD (mirrors
-   emit_push_x0 above for PUSH). The caller decides where X0 ends up. */
-static void emit_pop_x0(BlockCtx *c, uint32_t insn_eip) {
-  x86p_a64_emit_load32(c->e, EA_REG, CPU_REG, reg_off(kX86pEsp));
-  emit_checked_host_pointer(c, insn_eip, 4);
-  x86p_a64_emit_load32(c->e, kA64X0, HOSTPTR_REG, 0);
-
-  x86p_a64_emit_mov_w_w(c->e, kA64X1, EA_REG);
-  x86p_a64_emit_alu_w_imm(c->e, kA64Add, kA64X1, 4u);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEsp), kA64X1);
-}
-
-static void emit_pop(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
-  const X86pOperand *o = &insn->operand[0];
-
-  emit_pop_x0(c, insn_eip);
-
-  if (o->kind == kX86pOperandMem) {
-    emit_mem_prepare(c, o, insn_eip);
-    x86p_a64_emit_store32(c->e, HOSTPTR_REG, 0, kA64X0);
-    return;
-  }
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(o->reg), kA64X0);
-}
+/* ---- control transfers and the flags word on the stack ---------------------- */
 
 static void emit_pushfd(BlockCtx *c, uint32_t insn_eip) {
   x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
   emit_call(c->e, (void *)&x86p_cpu_eflags);
-  /* The return is a uint32_t (W0); emit_push_x0's store32 reads only W0, so
-     whatever the ABI left in X0's upper half is irrelevant here. */
-  emit_push_x0(c, insn_eip);
+  emit_push_from(c, kA64X0, insn_eip);
 }
 
 static void emit_popfd(BlockCtx *c, uint32_t insn_eip) {
-  emit_pop_x0(c, insn_eip); /* X0 = popped value, already the second AAPCS64 arg */
-  x86p_a64_emit_mov_w_w(c->e, kA64X1, kA64X0);
+  emit_pop_to(c, kA64X1, 0u, insn_eip);
   x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
   emit_call(c->e, (void *)&x86p_cpu_set_eflags);
 }
 
-static void emit_mov(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
-  const X86pOperand *dst = &insn->operand[0];
-  const X86pOperand *src = &insn->operand[1];
-  const int w = dst->size;
-
-  if (dst->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, dst, insn_eip, w);
-    if (src->kind == kX86pOperandImm) {
-      emit_store_imm_w(c->e, HOSTPTR_REG, 0, src->imm, w);
-      return;
-    }
-    emit_load_w(c->e, kA64X0, CPU_REG, reg_off_w(src->reg, w), w);
-    emit_store_w(c->e, HOSTPTR_REG, 0, kA64X0, w);
-    return;
-  }
-
-  if (src->kind == kX86pOperandImm) {
-    emit_store_imm_w(c->e, CPU_REG, reg_off_w(dst->reg, w), src->imm, w);
-    return;
-  }
-  if (src->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, src, insn_eip, w);
-    emit_load_w(c->e, kA64X0, HOSTPTR_REG, 0, w);
-  } else {
-    emit_load_w(c->e, kA64X0, CPU_REG, reg_off_w(src->reg, w), w);
-  }
-  emit_store_w(c->e, CPU_REG, reg_off_w(dst->reg, w), kA64X0, w);
-}
-
-static void emit_xchg32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
-  const X86pOperand *first = &insn->operand[0];
-  const X86pOperand *second = &insn->operand[1];
-  const X86pOperand *memory = first->kind == kX86pOperandMem ? first : second;
-  const X86pOperand *reg = first->kind == kX86pOperandReg ? first : second;
-
-  if (memory->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, memory, insn_eip, 4);
-    x86p_a64_emit_load32(c->e, kA64X0, HOSTPTR_REG, 0);
-    x86p_a64_emit_load32(c->e, kA64X1, CPU_REG, reg_off(reg->reg));
-    x86p_a64_emit_store32(c->e, HOSTPTR_REG, 0, kA64X1);
-    x86p_a64_emit_store32(c->e, CPU_REG, reg_off(reg->reg), kA64X0);
-    return;
-  }
-
-  x86p_a64_emit_load32(c->e, kA64X0, CPU_REG, reg_off(first->reg));
-  x86p_a64_emit_load32(c->e, kA64X1, CPU_REG, reg_off(second->reg));
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(first->reg), kA64X1);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(second->reg), kA64X0);
-}
-
-/* MOVZX / MOVSX -- see jit_x64.c's emit_movx for why the widened load plus an
-   optional sign-fill pair is enough and needs no new emitter. */
-static void emit_movx(BlockCtx *c, const X86pInsn *insn, int is_signed, uint32_t insn_eip) {
-  const X86pOperand *dst = &insn->operand[0];
-  const X86pOperand *src = &insn->operand[1];
-  const int sw = src->size; /* 1 or 2 */
-  const int dw = dst->size; /* 2 or 4 */
-
-  if (src->kind == kX86pOperandMem) {
-    emit_mem_prepare_w(c, src, insn_eip, sw);
-    emit_load_w(c->e, kA64X0, HOSTPTR_REG, 0, sw);
-  } else {
-    emit_load_w(c->e, kA64X0, CPU_REG, reg_off_w(src->reg, sw), sw);
-  }
-
-  if (is_signed) {
-    const uint8_t fill = (uint8_t)(32 - 8 * sw);
-    x86p_a64_emit_shl_w_imm(c->e, kA64X0, fill);
-    x86p_a64_emit_sar_w_imm(c->e, kA64X0, fill);
-  }
-
-  emit_store_w(c->e, CPU_REG, reg_off_w(dst->reg, dw), kA64X0, dw);
-}
-
-/*
- * Prologue: save X19 (CPU_REG) and X30 (LR), park the X86pCpu pointer.
- *
- * Unlike x86-64's CALL, which pushes the return address for free, AArch64's
- * BLR clobbers X30 on every helper call this backend emits -- so LR must be
- * saved and restored alongside CPU_REG rather than left to the caller's own
- * frame. STP/LDP through SP also satisfies AArch64's requirement that SP be
- * 16-byte aligned at every load/store through it.
- */
 /* CALL and RET -- see jit_x64.c's emit_call_rel for why these END the block
    with a plain successor EIP rather than refusing it. */
 static void emit_call_rel(BlockCtx *c, uint32_t return_eip, uint32_t target, uint32_t insn_eip) {
   x86p_a64_emit_mov_w_imm32(c->e, kA64X0, return_eip);
-  emit_push_x0(c, insn_eip);
+  emit_push_from(c, kA64X0, insn_eip);
   emit_call_exit(c, return_eip, target);
 }
 
@@ -622,8 +331,7 @@ static void emit_call_rel(BlockCtx *c, uint32_t return_eip, uint32_t target, uin
    stands and not from the stack after the return address has been pushed. */
 static void emit_read_branch_target(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip) {
   if (o->kind == kX86pOperandMem) {
-    emit_mem_prepare(c, o, insn_eip);
-    x86p_a64_emit_load32(c->e, TARGET_REG, HOSTPTR_REG, 0);
+    emit_guest_load(c, TARGET_REG, o, insn_eip, 4);
     return;
   }
   x86p_a64_emit_load32(c->e, TARGET_REG, CPU_REG, reg_off(o->reg));
@@ -637,22 +345,48 @@ static void emit_jmp_indirect(BlockCtx *c, const X86pInsn *insn, uint32_t insn_e
 static void emit_call_indirect(BlockCtx *c, const X86pInsn *insn, uint32_t return_eip, uint32_t insn_eip) {
   emit_read_branch_target(c, &insn->operand[0], insn_eip);
   x86p_a64_emit_mov_w_imm32(c->e, kA64X0, return_eip);
-  emit_push_x0(c, insn_eip);
+  emit_push_from(c, kA64X0, insn_eip);
   emit_call_indirect_exit(c, return_eip);
 }
 
 /* `release` is RET imm16's argument count, applied AFTER the pop because the
    immediate counts bytes ABOVE the return address. */
 static void emit_ret(BlockCtx *c, uint32_t release, uint32_t insn_eip) {
-  x86p_a64_emit_load32(c->e, EA_REG, CPU_REG, reg_off(kX86pEsp));
-  emit_checked_host_pointer(c, insn_eip, 4);
-  x86p_a64_emit_load32(c->e, kA64X0, HOSTPTR_REG, 0);
-
-  x86p_a64_emit_mov_w_w(c->e, kA64X1, EA_REG);
-  x86p_a64_emit_alu_w_imm(c->e, kA64Add, kA64X1, 4u + release);
-  x86p_a64_emit_store32(c->e, CPU_REG, reg_off(kX86pEsp), kA64X1);
-
+  emit_pop_to(c, kA64X0, release, insn_eip);
   emit_exit_from(c, kA64X0);
+}
+
+/* ---- what comes next -------------------------------------------------------- */
+
+int decode_at(const X86pMem *mem, uint32_t pc, X86pInsn *insn, uint32_t *avail) {
+  uint8_t bytes[X86P_MAX_INSN_LEN];
+  uint32_t i;
+  for (i = 0; i < (uint32_t)X86P_MAX_INSN_LEN; i++) {
+    uint32_t byte;
+    if (!x86p_mem_read(mem, pc + i, 1, &byte)) {
+      break;
+    }
+    bytes[i] = (uint8_t)byte;
+  }
+  *avail = i;
+  return i != 0u && x86p_decode(bytes, i, insn);
+}
+
+/* Whether the instruction at `pc` is a Jcc that may leave through a side exit,
+   so that an ALU form before it may leave its flags in registers. A guess: what
+   the translator makes of the Jcc settles where they are stored. */
+static int side_exit_follows(const BlockCtx *c, uint32_t pc) {
+  X86pInsn insn;
+  uint32_t avail;
+  return c->unobserved && decode_at(c->mem, pc, &insn, &avail) && is_side_exit(c, &insn, SIDE_EXIT_BYTES);
+}
+
+/* Whether the instruction can end the block, or leave it from its middle: a
+   transfer, a divide error, an x87 run's refusal. */
+static int may_leave_block(const X86pInsn *insn) {
+  return insn->op == (uint8_t)kX86pInsnCall || insn->op == (uint8_t)kX86pInsnRet || is_indirect_branch(insn) ||
+         is_relative_branch(insn) || insn->op == (uint8_t)kX86pInsnDiv || insn->op == (uint8_t)kX86pInsnIdiv ||
+         insn->op == (uint8_t)kX86pInsnX87;
 }
 
 /* ---- translation ----------------------------------------------------------
@@ -704,6 +438,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
      Tracked with the kind because a derivation is only reusable when BOTH are
      known: the flags of a byte operation are not the flags of a 32-bit one. */
   int last_w = -1;
+  /* The same for the tuple X86pCpu holds while a newer one is sunk. */
+  int stored_kind = -1;
+  int stored_w = -1;
   size_t insn_start;
   size_t tail_start;
 
@@ -735,21 +472,21 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     ctx.leaf_user = env->leaf_user;
     ctx.leaf_sites = env->leaf_sites;
   }
-  /* A guarded whole-space mapping: a host fault there never reaches the guest
-     (jit_flag_liveness.h). */
-  const int memory_unobserved = mem->lo == 0u && mem->size == UINT32_MAX && mem->guard_above >= 16u;
-  emit_prologue(&e, ctx.plan.host);
+  ctx.unobserved = mem->lo == 0u && mem->size == UINT32_MAX && mem->guard_above >= 16u;
+  emit_prologue(&e, ctx.plan.host, !ctx.unobserved);
   if (e.len > X86P_JIT_PROLOGUE_BYTES) {
     say(reason, reason_len, "internal: the prologue emitted %zu bytes, past %u", e.len, X86P_JIT_PROLOGUE_BYTES);
     return kX86pJitOutOfSpace;
   }
+  ctx.eip = eip;
+  e.vectors.x86_math = block_wants_x86_math(&ctx);
+  x86p_a64_emit_x86_math_on(&e);
+  ctx.loop_head = x86p_a64_emit_label(&e);
   insn_start = e.len;
 
   for (;;) {
-    uint8_t bytes[X86P_MAX_INSN_LEN];
     X86pInsn insn;
     uint32_t avail;
-    uint32_t i;
 
     if (!within_bound(e.len - insn_start, WORST_CASE_INSN_BYTES, "the instruction before", pc, reason, reason_len)) {
       return kX86pJitOutOfSpace;
@@ -758,25 +495,19 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     ctx.flag_regs_in = ctx.flag_regs_out;
     ctx.flag_regs_out = x86p_a64_flags_in_memory();
 
-    if (count >= MAX_INSNS) {
+    ctx.sink_flags = 0;
+    if (count >= MAX_INSNS || e.len > MAX_BLOCK_BYTES) {
       break;
     }
     /* An instruction inside a run may add an exit. None is open at the first,
        which must fit the advertised minimum. */
     const size_t run_exit = ctx.x87_run.open ? X86P_A64_X87_EXIT_BYTES : 0u;
-    if (e.len + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + ctx.tail_reserve + run_exit > code_cap) {
+    const size_t reserved = e.len + WORST_CASE_INSN_BYTES + EPILOGUE_BYTES + ctx.tail_reserve + run_exit;
+    if (reserved > code_cap) {
       break;
     }
 
-    avail = 0;
-    for (i = 0; i < (uint32_t)X86P_MAX_INSN_LEN; i++) {
-      uint32_t byte;
-      if (!x86p_mem_read(mem, pc + i, 1, &byte)) {
-        break;
-      }
-      bytes[i] = (uint8_t)byte;
-      avail++;
-    }
+    const int decoded = decode_at(mem, pc, &insn, &avail);
     if (avail == 0) {
       if (count == 0) {
         say(reason, reason_len, "guest EIP %08X is not mapped", pc);
@@ -785,7 +516,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       break;
     }
 
-    if (!x86p_decode(bytes, avail, &insn)) {
+    if (!decoded) {
       if (count == 0) {
         say(reason, reason_len, "the bytes at %08X are not an instruction", pc);
         return kX86pJitDecodeFailed;
@@ -808,6 +539,21 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       break;
     }
 
+    if (is_followed_jump(&ctx, &insn)) {
+      emit_sunk_flags(&ctx);
+      pc += insn.length + insn.operand[0].imm;
+      count++;
+      continue;
+    }
+
+    const int side_exit = is_side_exit(&ctx, &insn, code_cap - reserved);
+    if (!side_exit) {
+      emit_sunk_flags(&ctx);
+    }
+    if (may_leave_block(&insn) && !side_exit) {
+      x86p_a64_emit_vectors_flush(&e);
+    }
+
     if (insn.op == (uint8_t)kX86pInsnX87 && emit_x87_cached(&ctx, &insn, pc, count)) {
       if (insn.x87 == (uint8_t)kX86pX87InsnCompareInt) {
         last_kind = (int)kX86pFlagsExplicit;
@@ -822,6 +568,21 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       insn_start = e.len;
     }
     x87_cache_span_begin(&ctx);
+
+    /* What the dead-flag scan needs, as the emit loop stands at this instruction. */
+    const X86pJitFlagScan flag_scan = {mem,
+                                       eip,
+                                       boundary,
+                                       boundary_user,
+                                       count,
+                                       MAX_INSNS,
+                                       /* No x87 form on the way, so only what this run may still add: an
+                                          exit an instruction, and one write-back. */
+                                       e.len + ctx.tail_reserve + X86P_A64_X87_FLUSH_BYTES +
+                                           18u * X86P_A64_X87_EXIT_BYTES,
+                                       code_cap,
+                                       can_emit,
+                                       ctx.unobserved};
 
     if (insn.op == (uint8_t)kX86pInsnCall || insn.op == (uint8_t)kX86pInsnRet || is_indirect_branch(&insn)) {
       uint32_t next = pc + insn.length;
@@ -841,9 +602,30 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     }
 
     if (is_relative_branch(&insn)) {
+      const int loops = !side_exit && is_loop_back(&ctx, &insn, pc, code_cap - reserved);
       uint32_t next = pc + insn.length;
       uint32_t target = next + insn.operand[0].imm;
-      if (insn.op == (uint8_t)kX86pInsnJmp) {
+      if (side_exit) {
+        const int dead = ctx.sunk.on && x86p_jit_flag_write_is_dead(&flag_scan, next);
+        if (emit_jcc_side(&ctx, insn.cond, target, last_kind, last_w, dead)) {
+          /* X86pCpu still holds the tuple from before the one that was sunk. */
+          last_kind = stored_kind;
+          last_w = stored_w;
+        }
+        pc = next;
+        count++;
+        continue;
+      }
+      if (!loops) {
+        x86p_a64_emit_x86_math_off(&e);
+      }
+      if (loops) {
+        if (insn.op == (uint8_t)kX86pInsnJcc) {
+          (void)emit_jcc_side(&ctx, insn.cond ^ 1u, next, last_kind, last_w, 0);
+        }
+        emit_loop_back(&ctx);
+        out->loops = 1u;
+      } else if (insn.op == (uint8_t)kX86pInsnJmp) {
         emit_exit(&ctx, target);
       } else if (insn.op != kX86pInsnJcc) {
         emit_loop(&ctx, &insn, target, next);
@@ -856,20 +638,11 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       break;
     }
 
-    /* What the dead-flag scan needs, as the emit loop stands at this instruction. */
-    const X86pJitFlagScan flag_scan = {mem,
-                                       eip,
-                                       boundary,
-                                       boundary_user,
-                                       count,
-                                       MAX_INSNS,
-                                       /* No x87 form on the way, so only what this run may still add: an
-                                          exit an instruction, and one write-back. */
-                                       e.len + ctx.tail_reserve + X86P_A64_X87_FLUSH_BYTES +
-                                           18u * X86P_A64_X87_EXIT_BYTES,
-                                       code_cap,
-                                       can_emit,
-                                       memory_unobserved};
+    if (insn.op == (uint8_t)kX86pInsnAlu || insn.op == (uint8_t)kX86pInsnAluUnary) {
+      ctx.sink_flags = side_exit_follows(&ctx, pc + insn.length);
+      stored_kind = last_kind;
+      stored_w = last_w;
+    }
 
     switch (insn.op) {
     case kX86pInsnNop:
@@ -1056,7 +829,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       int writes_dest;
       if (inline_alu_shape(insn.alu, &host, &kind, &writes_dest)) {
         int dead = x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);
-        emit_alu_inline(&ctx, &insn, host, kind, writes_dest, last_kind, dead, pc);
+        emit_alu_inline(&ctx, &insn, host, kind, writes_dest, dead, pc);
         if (!dead) {
           last_kind = (int)kind;
           last_w = insn.operand[0].size;
@@ -1097,8 +870,12 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     return kX86pJitOutOfSpace;
   }
   emit_x87_cache_flush(&ctx);
+  emit_sunk_flags(&ctx);
+  x86p_a64_emit_vectors_flush(&e); /* nothing, after a transfer */
+  e.vectors.valid = 0;             /* the tail's calls are other paths' */
   tail_start = e.len;
   if (!terminated) {
+    x86p_a64_emit_x86_math_off(&e);
     emit_block_end(&ctx, pc, exit);
   }
 
@@ -1114,7 +891,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     }
     x86p_a64_emit_store32(&e, CPU_REG, eip_off(), FAULTPC_REG);
     x86p_a64_emit_mov_w_imm32(&e, kA64X0, (uint32_t)kX86pJitExitMemoryFault);
-    emit_frame_return(&e);
+    emit_frame_return(&ctx);
   }
 
   if (ctx.ndivide_faults) {
@@ -1124,13 +901,15 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     }
     x86p_a64_emit_store32(&e, CPU_REG, eip_off(), FAULTPC_REG);
     x86p_a64_emit_mov_w_imm32(&e, kA64X0, (uint32_t)kX86pJitExitDivideError);
-    emit_frame_return(&e);
+    emit_frame_return(&ctx);
   }
 
+  emit_side_exits(&ctx);
   emit_tail_routines(&ctx);
   emit_sse_tail(&ctx);
   emit_x87_routines(&ctx);
   emit_x87_cache_tail(&ctx);
+  emit_return_tail(&ctx);
   if (!within_bound(
           e.len - tail_start, EPILOGUE_BYTES + ctx.tail_reserve, "the tail of the block", eip, reason, reason_len)) {
     return kX86pJitOutOfSpace;

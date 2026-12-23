@@ -12,7 +12,6 @@ void emit_alu_inline(BlockCtx *c,
                      X86pA64Alu host,
                      X86pFlagKind kind,
                      int writes_dest,
-                     int last_kind,
                      int flags_dead,
                      uint32_t insn_eip);
 

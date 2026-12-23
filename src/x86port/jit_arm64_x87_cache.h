@@ -27,7 +27,7 @@
  * and helper: a refusal costs a dispatch, never an answer, and always makes
  * progress.
  *
- * D8-D15 and X23 are callee-saved, so a helper called inside a run keeps them.
+ * D8-D15 are callee-saved, so a helper called inside a run keeps them.
  */
 #ifndef X86PORT_JIT_ARM64_X87_CACHE_H
 #define X86PORT_JIT_ARM64_X87_CACHE_H
