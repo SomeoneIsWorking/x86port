@@ -64,7 +64,7 @@ static void put_x87(Program *p) {
   const uint8_t m32 = (uint8_t)(4u * rnd(28));
   const uint8_t m64 = (uint8_t)(8u * rnd(14));
   const uint8_t arith = (uint8_t)(((const uint8_t[]){0, 1, 4, 5, 6, 7})[rnd(6)] << 3);
-  switch (rnd(26)) {
+  switch (rnd(28)) {
   case 0:
   case 1:
   case 2:
@@ -141,6 +141,10 @@ static void put_x87(Program *p) {
       PUT(0xD9, 0xFA); /* fsqrt */
     }
     break;
+  case 25:
+  case 26:
+    PUT(rnd(2) ? 0xDB : 0xDF, (uint8_t)((rnd(2) ? 0xE8 : 0xF0) + i)); /* fucomi, fcomi and with a pop */
+    break;
   default:
     PUT(0xDF, 0xE0); /* fnstsw ax */
     break;
@@ -151,7 +155,7 @@ static void put_x87(Program *p) {
    something that ends a run or faults. */
 static void put_other(Program *p) {
   const uint8_t m = (uint8_t)(4u * rnd(28));
-  switch (rnd(20)) {
+  switch (rnd(27)) {
   case 0:
   case 1:
     PUT(0x8B, 0x43, m); /* mov eax, m */
@@ -204,6 +208,32 @@ static void put_other(Program *p) {
     break;
   case 18:
     PUT(0xD9, 0xFE); /* fsin */
+    break;
+  case 19:
+    PUT(0xF3, 0x0F, 0x10, 0x43, m); /* movss xmm0, m */
+    break;
+  case 20:
+    PUT(0xF3, 0x0F, 0x11, 0x43, m); /* movss m, xmm0 */
+    break;
+  case 21:
+    PUT(0xF3, 0x0F, (uint8_t)(rnd(2) ? 0x59 : 0x5E), 0x43, m); /* mulss, divss xmm0, m */
+    break;
+  case 22:
+    PUT(0x0F, 0x2F, 0x43, m); /* comiss xmm0, m */
+    break;
+  case 23:
+    if (rnd(4)) {
+      PUT(0x66, 0x0F, 0x6E, 0xC9); /* movd xmm1, ecx */
+    } else {
+      /* movd mm0, ecx; emms: the x87 file. MOVD alone would tag every register
+         valid, and one the run popped holds no specified value. */
+      PUT(0x0F, 0x6E, 0xC1);
+      PUT(0x0F, 0x77);
+    }
+    break;
+  case 24:
+  case 25:
+    PUT(0x0F, (uint8_t)(0x90 + rnd(16)), 0xC1); /* setcc cl */
     break;
   default:
     if (rnd(6) == 0) {

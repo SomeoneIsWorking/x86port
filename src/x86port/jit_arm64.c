@@ -809,6 +809,10 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     }
 
     if (insn.op == (uint8_t)kX86pInsnX87 && emit_x87_cached(&ctx, &insn, pc, count)) {
+      if (insn.x87 == (uint8_t)kX86pX87InsnCompareInt) {
+        last_kind = (int)kX86pFlagsExplicit;
+        last_w = 4;
+      }
       pc += insn.length;
       count++;
       continue;

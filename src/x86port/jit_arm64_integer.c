@@ -76,6 +76,24 @@ void emit_record_flags(BlockCtx *c, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, in
   c->flag_regs_out.r = (int)r;
 }
 
+/* NZCV holds FCMP a, b: the EFLAGS word x86p_sse_compare_flags and
+   x86p_x87_compare_flags record. The moves leave NZCV alone. */
+void emit_record_compare(BlockCtx *c) {
+  X86pA64Emit *e = c->e;
+  x86p_a64_emit_mov_w_imm32(e, kA64X0, X86P_EFLAGS_FIXED);
+  x86p_a64_emit_mov_w_imm32(e, kA64X1, X86P_EFLAGS_FIXED | X86P_CF);
+  x86p_a64_emit_csel_w(e, kA64CondMi, kA64X0, kA64X1, kA64X0);
+  x86p_a64_emit_mov_w_imm32(e, kA64X1, X86P_EFLAGS_FIXED | X86P_ZF);
+  x86p_a64_emit_csel_w(e, kA64CondEq, kA64X0, kA64X1, kA64X0);
+  x86p_a64_emit_mov_w_imm32(e, kA64X1, X86P_EFLAGS_FIXED | X86P_ZF | X86P_PF | X86P_CF);
+  x86p_a64_emit_csel_w(e, kA64CondVs, kA64X0, kA64X1, kA64X0);
+  x86p_a64_emit_mov_w_w(e, kA64X2, kA64X0);
+  x86p_a64_emit_alu_w_imm(e, kA64And, kA64X2, X86P_CF);
+  x86p_a64_emit_store8_reg(e, CPU_REG, FLAG_CARRY_IN, kA64X2);
+  x86p_a64_emit_mov_w_imm32(e, kA64X1, 0u);
+  emit_record_flags(c, kA64X0, kA64X1, kA64X1, (int)kX86pFlagsExplicit, 4);
+}
+
 /*
  * Store `carry_in`: the CF the flag state held BEFORE this operation
  * overwrites it -- see jit_x64.c's emit_compute_carry_in for the full

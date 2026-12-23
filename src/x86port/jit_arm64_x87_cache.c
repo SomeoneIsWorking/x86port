@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "emit_arm64.h"
 #include "jit_arm64_x87_inline.h"
+#include "simd.h"
 #include "x87.h"
 #include "x87_double_arith.h"
 #include "x87_ext80_widen.h"
@@ -424,6 +425,26 @@ static void form_compare(BlockCtx *c, const X86pInsn *insn, uint32_t eip, X87Slo
   pops(c, insn->x87_pops);
 }
 
+/* The register FCOMI and FUCOMI compare ST(0) with, in either spelling. */
+static unsigned compare_flags_index(const X86pInsn *insn) {
+  return (unsigned)insn->operand[insn->operands == 2 ? 1 : 0].reg;
+}
+
+/* FCOMI and FUCOMI(P): the answer in EFLAGS, and C1 cleared. A NaN never
+   enters a run, so neither operand is one. */
+static void form_compare_flags(BlockCtx *c, const X86pInsn *insn, X87Slow *r) {
+  X86pA64Emit *e = c->e;
+  const int32_t status = (int32_t)(offsetof(X86pCpu, x87) + offsetof(X86pX87, status));
+  const unsigned b = host_d(value(c, r, slot_of(c, compare_flags_index(insn)), 1));
+  const unsigned a = host_d(value(c, r, slot_of(c, 0), 1));
+  x86p_a64_emit_load16_zx(e, kA64X0, CPU_REG, status);
+  x86p_a64_emit_alu_w_imm(e, kA64And, kA64X0, (uint16_t)~X86P_X87_C1);
+  x86p_a64_emit_store16_reg(e, CPU_REG, status, kA64X0);
+  x86p_a64_emit_fcmp_d(e, a, b);
+  emit_record_compare(c);
+  pops(c, insn->x87_pops);
+}
+
 static void form_exchange(BlockCtx *c, const X86pInsn *insn, X87Slow *r) {
   X87RunSlot *a = value(c, r, slot_of(c, 0), 1);
   X87RunSlot *b = value(c, r, slot_of(c, insn->operands ? (unsigned)insn->operand[0].reg : 1u), 1);
@@ -492,6 +513,7 @@ static int takes(const X86pInsn *insn) {
     return insn->x87 != kX86pX87InsnArith || insn->x87_op <= (uint8_t)kX86pX87Div;
   case kX86pX87InsnLoadInt:
     return o->size == 2 || o->size == 4;
+  case kX86pX87InsnCompareInt:
   case kX86pX87InsnExchange:
   case kX86pX87InsnChangeSign:
   case kX86pX87InsnAbs:
@@ -526,6 +548,8 @@ static int plainly_refused(const BlockCtx *c, const X86pInsn *insn) {
     return 0;
   case kX86pX87InsnStore:
     return slot[slot_of(c, 0)].now == kEmpty;
+  case kX86pX87InsnCompareInt:
+    return slot[slot_of(c, 0)].now == kEmpty || slot[slot_of(c, compare_flags_index(insn))].now == kEmpty;
   case kX86pX87InsnCompare:
   case kX86pX87InsnExchange:
     return slot[slot_of(c, 0)].now == kEmpty || slot[slot_of(c, insn->operands ? (unsigned)st0 : 1u)].now == kEmpty;
@@ -619,6 +643,9 @@ int emit_x87_cached(BlockCtx *c, const X86pInsn *insn, uint32_t eip, uint32_t co
   case kX86pX87InsnCompare:
     form_compare(c, insn, eip, &refusals);
     break;
+  case kX86pX87InsnCompareInt:
+    form_compare_flags(c, insn, &refusals);
+    break;
   case kX86pX87InsnExchange:
     form_exchange(c, insn, &refusals);
     break;
@@ -638,6 +665,18 @@ int emit_x87_cached(BlockCtx *c, const X86pInsn *insn, uint32_t eip, uint32_t co
   }
   keep_exits(c, &refusals, description, eip);
   return 1;
+}
+
+/* A form that neither names an MMX register nor empties that file, which is
+   the x87 one. A helper it calls keeps D8-D15 and X23, as every callee must. */
+static int leaves_x87_alone(const X86pInsn *insn) {
+  int i;
+  for (i = 0; i < insn->operands; i++) {
+    if (insn->operand[i].kind == kX86pOperandMmx) {
+      return 0;
+    }
+  }
+  return insn->simd != (uint8_t)kX86pSimdEmms && insn->simd != (uint8_t)kX86pSimdPf;
 }
 
 int x87_cache_spans(const BlockCtx *c, const X86pInsn *insn) {
@@ -661,6 +700,8 @@ int x87_cache_spans(const BlockCtx *c, const X86pInsn *insn) {
   case kX86pInsnPush:
   case kX86pInsnPop:
     return 1;
+  case kX86pInsnSimd:
+    return leaves_x87_alone(insn);
   case kX86pInsnX87:
     return insn->x87 == (uint8_t)kX86pX87InsnWait;
   default:

@@ -241,6 +241,9 @@ static inline int32_t flag_off(size_t field) {
  * `c->flag_regs_out` naming the registers for the instruction that follows.
  */
 void emit_record_flags(BlockCtx *c, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, int kind, int w);
+/* Record the EFLAGS word of the floating-point compare NZCV holds, as COMISS
+   and FCOMI leave it. Writes W0-W2. */
+void emit_record_compare(BlockCtx *c);
 
 /* ---- calling a host helper ------------------------------------------------
  * The AAPCS64 counterpart of x64's repeated "mov r64,imm64; call r64"

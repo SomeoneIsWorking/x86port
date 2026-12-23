@@ -10,9 +10,9 @@
  * register and convert once, when the run ends.
  *
  * THE RUN. It opens at an x87 form this file takes, spans the integer
- * instructions that leave the x87 unit alone, and is written back -- values,
- * tags, TOP -- before anything else: another x87 form, MMX or SSE, a string
- * instruction, and every exit of the block. TOP moves are known while
+ * instructions and the SSE forms on XMM registers, which leave the x87 unit
+ * alone, and is written back -- values, tags, TOP -- before anything else:
+ * another x87 form, MMX, a string instruction, and every exit of the block. TOP moves are known while
  * translating, so inside a run they cost nothing; a value pushed and popped
  * inside one never reaches the register file.
  *

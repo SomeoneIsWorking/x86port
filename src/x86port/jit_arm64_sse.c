@@ -258,25 +258,13 @@ static int emit_compare(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   return 1;
 }
 
-/* COMISS and its three relatives: an explicit EFLAGS word (flags.h). */
+/* COMISS and its three relatives. */
 static void emit_compare_flags(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const int single = insn->simd == kX86pSimdComiss || insn->simd == kX86pSimdUcomiss;
-  X86pA64Emit *e = c->e;
   load_source(c, B, insn, pc);
   load_xmm(c, A, &insn->operand[0]);
-  x86p_a64_emit_mov_w_imm32(e, kA64X0, X86P_EFLAGS_FIXED);
-  x86p_a64_emit_mov_w_imm32(e, kA64X2, X86P_EFLAGS_FIXED | X86P_CF);
-  x86p_a64_emit_mov_w_imm32(e, kA64X3, X86P_EFLAGS_FIXED | X86P_ZF);
-  x86p_a64_emit_mov_w_imm32(e, kA64X4, X86P_EFLAGS_FIXED | X86P_ZF | X86P_PF | X86P_CF);
-  x86p_a64_emit_mov_w_imm32(e, kA64X1, 0u);
   op3(c, single ? kA64VFcmpS : kA64VFcmpD, 0u, A, B);
-  x86p_a64_emit_csel_w(e, kA64CondMi, kA64X0, kA64X2, kA64X0);
-  x86p_a64_emit_csel_w(e, kA64CondEq, kA64X0, kA64X3, kA64X0);
-  x86p_a64_emit_csel_w(e, kA64CondVs, kA64X0, kA64X4, kA64X0);
-  x86p_a64_emit_mov_w_w(e, kA64X2, kA64X0);
-  x86p_a64_emit_alu_w_imm(e, kA64And, kA64X2, X86P_CF);
-  x86p_a64_emit_store8_reg(e, CPU_REG, FLAG_CARRY_IN, kA64X2);
-  emit_record_flags(c, kA64X0, kA64X1, kA64X1, (int)kX86pFlagsExplicit, 4);
+  emit_record_compare(c);
 }
 
 /* ---- reciprocal estimates --------------------------------------------------- */
