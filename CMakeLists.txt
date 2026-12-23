@@ -102,7 +102,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     src/x86port/jit_arm64_alu.c
     src/x86port/jit_arm64_calls.c
     src/x86port/jit_arm64_branch.c
-    src/x86port/jit_arm64_simd.c
+    src/x86port/jit_arm64_sse.c
     src/x86port/jit_arm64_x87_register.c
     src/x86port/jit_arm64_x87.c
     src/x86port/jit_arm64_x87_inline.c
@@ -176,6 +176,7 @@ add_library(x86port_runtime STATIC
   src/x86port/x87_register.c
   src/x86port/emit_x64.c
   src/x86port/emit_arm64.c
+  src/x86port/emit_arm64_vector.c
   src/x86port/emit_wasm.c
   src/x86port/jit_call_forms.c
   src/x86port/jit_status.c
@@ -512,6 +513,10 @@ add_executable(test_emit_arm64 tests/test_emit_arm64.c)
 target_link_libraries(test_emit_arm64 PRIVATE x86port_runtime)
 x86p_strict_target(test_emit_arm64)
 add_test(NAME test_emit_arm64 COMMAND test_emit_arm64)
+add_executable(test_emit_arm64_vector tests/test_emit_arm64_vector.c)
+target_link_libraries(test_emit_arm64_vector PRIVATE x86port_runtime)
+x86p_strict_target(test_emit_arm64_vector)
+add_test(NAME test_emit_arm64_vector COMMAND test_emit_arm64_vector)
 
 # The wasm encoder's oracle is a real WebAssembly engine rather than a
 # disassembler: it validates each emitted module against the specification and
@@ -582,17 +587,11 @@ if(NOT EMSCRIPTEN)
   x86p_strict_target(test_jit_x64_membase)
   add_test(NAME test_jit_x64_membase COMMAND test_jit_x64_membase)
   set_tests_properties(test_jit_x64_membase PROPERTIES SKIP_RETURN_CODE 77)
-  # The forms the x64 back end emits as the host's own instruction, so no other
-  # back end has them to be tested.
-  set(X86P_HOST_FORM_DIFFERENTIALS "")
-  if("src/x86port/jit_x64.c" IN_LIST X86P_JIT_BACKEND_SOURCES)
-    set(X86P_HOST_FORM_DIFFERENTIALS test_jit_x64_sse)
-    add_executable(test_jit_x64_sse tests/test_jit_x64_sse.c tests/jit_x64_harness.c)
-    target_link_libraries(test_jit_x64_sse PRIVATE x86port_runtime x86port_test_oracle)
-    x86p_strict_target(test_jit_x64_sse)
-    add_test(NAME test_jit_x64_sse COMMAND test_jit_x64_sse)
-    set_tests_properties(test_jit_x64_sse PROPERTIES SKIP_RETURN_CODE 77)
-  endif()
+  add_executable(test_jit_x64_sse tests/test_jit_x64_sse.c tests/jit_x64_harness.c)
+  target_link_libraries(test_jit_x64_sse PRIVATE x86port_runtime x86port_test_oracle)
+  x86p_strict_target(test_jit_x64_sse)
+  add_test(NAME test_jit_x64_sse COMMAND test_jit_x64_sse)
+  set_tests_properties(test_jit_x64_sse PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test_jit_x64_deferred tests/test_jit_x64_deferred.c tests/jit_x64_harness.c)
   target_link_libraries(test_jit_x64_deferred PRIVATE x86port_runtime x86port_test_oracle)
   x86p_strict_target(test_jit_x64_deferred)
@@ -616,7 +615,7 @@ if(NOT EMSCRIPTEN)
   # wherever a cached host register disagrees with X86pCpu, takes the place of
   # the archive's copy, which then is never pulled in.
   foreach(differential test_jit_x64 test_jit_x64_x87 test_jit_x64_membase test_jit_x64_deferred test_jit_engine
-                       ${X86P_HOST_FORM_DIFFERENTIALS})
+                       test_jit_x64_sse)
     add_executable(${differential}_gpr_checked tests/${differential}.c src/x86port/jit_x64_gpr.c)
     if(NOT differential STREQUAL "test_jit_engine")
       target_sources(${differential}_gpr_checked PRIVATE tests/jit_x64_harness.c)

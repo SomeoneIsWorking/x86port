@@ -212,7 +212,7 @@ static int can_emit(const X86pInsn *insn) {
   case kX86pInsnPopad:
     return insn->operands == 0;
   case kX86pInsnSimd:
-    return simd_bits_is_emittable(insn) || x86p_jit_simd_is_callable(insn);
+    return x86p_jit_simd_is_callable(insn);
   case kX86pInsnMov:
     return mov_is_emittable(insn);
   case kX86pInsnMovzx:
@@ -907,14 +907,12 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       emit_stack_all(&ctx, insn.op, pc);
       break;
     case kX86pInsnSimd:
-      if (simd_bits_is_emittable(&insn)) {
-        emit_simd_bits(&ctx, &insn, pc);
-      } else {
+      if (!emit_sse(&ctx, &insn, pc)) {
         emit_simd_call(&ctx, &insn, pc);
-        if (x86p_simd_writes_flags((X86pSimdOp)insn.simd)) {
-          last_kind = -1;
-          last_w = -1;
-        }
+      }
+      if (x86p_simd_writes_flags((X86pSimdOp)insn.simd)) {
+        last_kind = (int)kX86pFlagsExplicit;
+        last_w = 4;
       }
       break;
     case kX86pInsnMov:
@@ -1126,6 +1124,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
   }
 
   emit_tail_routines(&ctx);
+  emit_sse_tail(&ctx);
   emit_x87_routines(&ctx);
   emit_x87_cache_tail(&ctx);
   if (!within_bound(

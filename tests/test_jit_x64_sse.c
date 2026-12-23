@@ -1,6 +1,7 @@
 /*
- * test_jit_x64_sse -- every SSE and SSE2 floating-point form the x64 back end
- * emits as the host instruction, against the interpreter.
+ * test_jit_x64_sse -- every SSE and SSE2 form a native back end emits inline,
+ * against the interpreter: the host's own instructions on x64, Advanced SIMD
+ * on ARM64.
  *
  * Each form runs with a register source, its own destination as source, and a
  * memory source, over lanes drawn from the values that separate one rule from
@@ -36,42 +37,134 @@ typedef struct Form {
   Dest dest;
   int registers; /* has a register source */
   int memory;    /* has a memory operand */
+  int arm_only;  /* the x64 back end may call the helper for it */
+  uint8_t group; /* the ModRM opcode extension of a form whose only register is in rm */
 } Form;
 
 #define ARITH(suffix, prefix)                                                                                          \
-  {"SQRT" suffix, prefix, 0x51u, 0u, kDestXmm, 1, 1}, {"ADD" suffix, prefix, 0x58u, 0u, kDestXmm, 1, 1},               \
-      {"MUL" suffix, prefix, 0x59u, 0u, kDestXmm, 1, 1}, {"SUB" suffix, prefix, 0x5Cu, 0u, kDestXmm, 1, 1},            \
-      {"MIN" suffix, prefix, 0x5Du, 0u, kDestXmm, 1, 1}, {"DIV" suffix, prefix, 0x5Eu, 0u, kDestXmm, 1, 1},            \
-      {"MAX" suffix, prefix, 0x5Fu, 0u, kDestXmm, 1, 1}, {"CMP" suffix, prefix, 0xC2u, 8u, kDestXmm, 1, 1}
+  {"SQRT" suffix, prefix, 0x51u, 0u, kDestXmm, 1, 1, 0, 0u}, {"ADD" suffix, prefix, 0x58u, 0u, kDestXmm, 1, 1, 0, 0u}, \
+      {"MUL" suffix, prefix, 0x59u, 0u, kDestXmm, 1, 1, 0, 0u},                                                        \
+      {"SUB" suffix, prefix, 0x5Cu, 0u, kDestXmm, 1, 1, 0, 0u},                                                        \
+      {"MIN" suffix, prefix, 0x5Du, 0u, kDestXmm, 1, 1, 0, 0u},                                                        \
+      {"DIV" suffix, prefix, 0x5Eu, 0u, kDestXmm, 1, 1, 0, 0u},                                                        \
+      {"MAX" suffix, prefix, 0x5Fu, 0u, kDestXmm, 1, 1, 0, 0u},                                                        \
+      {"CMP" suffix, prefix, 0xC2u, 8u, kDestXmm, 1, 1, 0, 0u}
 
 static const Form kForms[] = {
     ARITH("PS", 0u),
     ARITH("PD", 0x66u),
     ARITH("SS", 0xF3u),
     ARITH("SD", 0xF2u),
-    {"RSQRTPS", 0u, 0x52u, 0u, kDestXmm, 1, 1},
-    {"RSQRTSS", 0xF3u, 0x52u, 0u, kDestXmm, 1, 1},
-    {"RCPPS", 0u, 0x53u, 0u, kDestXmm, 1, 1},
-    {"RCPSS", 0xF3u, 0x53u, 0u, kDestXmm, 1, 1},
-    {"UNPCKLPS", 0u, 0x14u, 0u, kDestXmm, 1, 1},
-    {"UNPCKHPS", 0u, 0x15u, 0u, kDestXmm, 1, 1},
-    {"SHUFPS", 0u, 0xC6u, 255u, kDestXmm, 1, 1},
-    {"SHUFPD", 0x66u, 0xC6u, 4u, kDestXmm, 1, 1},
-    {"CVTDQ2PS", 0u, 0x5Bu, 0u, kDestXmm, 1, 1},
-    {"CVTPS2DQ", 0x66u, 0x5Bu, 0u, kDestXmm, 1, 1},
-    {"CVTTPS2DQ", 0xF3u, 0x5Bu, 0u, kDestXmm, 1, 1},
-    {"CVTPS2PD", 0u, 0x5Au, 0u, kDestXmm, 1, 1},
-    {"CVTPD2PS", 0x66u, 0x5Au, 0u, kDestXmm, 1, 1},
-    {"CVTSS2SD", 0xF3u, 0x5Au, 0u, kDestXmm, 1, 1},
-    {"CVTSD2SS", 0xF2u, 0x5Au, 0u, kDestXmm, 1, 1},
-    {"CVTDQ2PD", 0xF3u, 0xE6u, 0u, kDestXmm, 1, 1},
-    {"CVTPD2DQ", 0xF2u, 0xE6u, 0u, kDestXmm, 1, 1},
-    {"CVTTPD2DQ", 0x66u, 0xE6u, 0u, kDestXmm, 1, 1},
-    {"MOVSD load", 0xF2u, 0x10u, 0u, kDestXmm, 0, 1},
-    {"MOVSD store", 0xF2u, 0x11u, 0u, kDestStore, 0, 1},
-    {"MOVMSKPS", 0u, 0x50u, 0u, kDestGpr, 1, 0},
-    {"MOVMSKPD", 0x66u, 0x50u, 0u, kDestGpr, 1, 0},
-    {"PMOVMSKB", 0x66u, 0xD7u, 0u, kDestGpr, 1, 0},
+    {"RSQRTPS", 0u, 0x52u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"RSQRTSS", 0xF3u, 0x52u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"RCPPS", 0u, 0x53u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"RCPSS", 0xF3u, 0x53u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"UNPCKLPS", 0u, 0x14u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"UNPCKHPS", 0u, 0x15u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"SHUFPS", 0u, 0xC6u, 255u, kDestXmm, 1, 1, 0, 0u},
+    {"SHUFPD", 0x66u, 0xC6u, 4u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTDQ2PS", 0u, 0x5Bu, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTPS2DQ", 0x66u, 0x5Bu, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTTPS2DQ", 0xF3u, 0x5Bu, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTPS2PD", 0u, 0x5Au, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTPD2PS", 0x66u, 0x5Au, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTSS2SD", 0xF3u, 0x5Au, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTSD2SS", 0xF2u, 0x5Au, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTDQ2PD", 0xF3u, 0xE6u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTPD2DQ", 0xF2u, 0xE6u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"CVTTPD2DQ", 0x66u, 0xE6u, 0u, kDestXmm, 1, 1, 0, 0u},
+    {"MOVSD load", 0xF2u, 0x10u, 0u, kDestXmm, 0, 1, 0, 0u},
+    {"MOVSD store", 0xF2u, 0x11u, 0u, kDestStore, 0, 1, 0, 0u},
+    {"MOVMSKPS", 0u, 0x50u, 0u, kDestGpr, 1, 0, 0, 0u},
+    {"MOVMSKPD", 0x66u, 0x50u, 0u, kDestGpr, 1, 0, 0, 0u},
+    {"MOVAPS", 0u, 0x28u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVAPS store", 0u, 0x29u, 0u, kDestStore, 1, 1, 1, 0u},
+    {"MOVSS", 0xF3u, 0x10u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVSS store", 0xF3u, 0x11u, 0u, kDestStore, 0, 1, 1, 0u},
+    {"MOVSD", 0xF2u, 0x10u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVLPS or MOVHLPS", 0u, 0x12u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVHPS or MOVLHPS", 0u, 0x16u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVLPS store", 0u, 0x13u, 0u, kDestStore, 0, 1, 1, 0u},
+    {"MOVHPS store", 0u, 0x17u, 0u, kDestStore, 0, 1, 1, 0u},
+    {"MOVQ", 0xF3u, 0x7Eu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVQ store", 0x66u, 0xD6u, 0u, kDestStore, 1, 1, 1, 0u},
+    {"MOVD", 0x66u, 0x6Eu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"MOVD to r32", 0x66u, 0x7Eu, 0u, kDestStore, 0, 1, 1, 0u},
+    {"ANDPS", 0u, 0x54u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"ANDNPS", 0u, 0x55u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"ORPS", 0u, 0x56u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"XORPS", 0u, 0x57u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"UCOMISS", 0u, 0x2Eu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"COMISS", 0u, 0x2Fu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"UCOMISD", 0x66u, 0x2Eu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"COMISD", 0x66u, 0x2Fu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"CVTSI2SS", 0xF3u, 0x2Au, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"CVTTSS2SI", 0xF3u, 0x2Cu, 0u, kDestGpr, 1, 1, 1, 0u},
+    {"CVTSS2SI", 0xF3u, 0x2Du, 0u, kDestGpr, 1, 1, 1, 0u},
+    {"CVTSI2SD", 0xF2u, 0x2Au, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"CVTTSD2SI", 0xF2u, 0x2Cu, 0u, kDestGpr, 1, 1, 1, 0u},
+    {"CVTSD2SI", 0xF2u, 0x2Du, 0u, kDestGpr, 1, 1, 1, 0u},
+    {"PUNPCKLBW", 0x66u, 0x60u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKLWD", 0x66u, 0x61u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKLDQ", 0x66u, 0x62u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PACKSSWB", 0x66u, 0x63u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PCMPGTB", 0x66u, 0x64u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PCMPGTW", 0x66u, 0x65u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PCMPGTD", 0x66u, 0x66u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PACKUSWB", 0x66u, 0x67u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKHBW", 0x66u, 0x68u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKHWD", 0x66u, 0x69u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKHDQ", 0x66u, 0x6Au, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PACKSSDW", 0x66u, 0x6Bu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKLQDQ", 0x66u, 0x6Cu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PUNPCKHQDQ", 0x66u, 0x6Du, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PCMPEQB", 0x66u, 0x74u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PCMPEQW", 0x66u, 0x75u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PCMPEQD", 0x66u, 0x76u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDQ", 0x66u, 0xD4u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PMULLW", 0x66u, 0xD5u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBUSB", 0x66u, 0xD8u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBUSW", 0x66u, 0xD9u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PMINUB", 0x66u, 0xDAu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PAND", 0x66u, 0xDBu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDUSB", 0x66u, 0xDCu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDUSW", 0x66u, 0xDDu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PMAXUB", 0x66u, 0xDEu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PANDN", 0x66u, 0xDFu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PAVGB", 0x66u, 0xE0u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PAVGW", 0x66u, 0xE3u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBSB", 0x66u, 0xE8u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBSW", 0x66u, 0xE9u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PMINSW", 0x66u, 0xEAu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"POR", 0x66u, 0xEBu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDSB", 0x66u, 0xECu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDSW", 0x66u, 0xEDu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PMAXSW", 0x66u, 0xEEu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PXOR", 0x66u, 0xEFu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PMADDWD", 0x66u, 0xF5u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBB", 0x66u, 0xF8u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBW", 0x66u, 0xF9u, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBD", 0x66u, 0xFAu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSUBQ", 0x66u, 0xFBu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDB", 0x66u, 0xFCu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDW", 0x66u, 0xFDu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PADDD", 0x66u, 0xFEu, 0u, kDestXmm, 1, 1, 1, 0u},
+    {"PSHUFD", 0x66u, 0x70u, 255u, kDestXmm, 1, 1, 1, 0u},
+    {"PSHUFLW", 0xF2u, 0x70u, 255u, kDestXmm, 1, 1, 1, 0u},
+    {"PSHUFHW", 0xF3u, 0x70u, 255u, kDestXmm, 1, 1, 1, 0u},
+    {"PSRLW", 0x66u, 0x71u, 20u, kDestXmm, 1, 0, 1, 2u},
+    {"PSRAW", 0x66u, 0x71u, 20u, kDestXmm, 1, 0, 1, 4u},
+    {"PSLLW", 0x66u, 0x71u, 20u, kDestXmm, 1, 0, 1, 6u},
+    {"PSRLD", 0x66u, 0x72u, 36u, kDestXmm, 1, 0, 1, 2u},
+    {"PSRAD", 0x66u, 0x72u, 36u, kDestXmm, 1, 0, 1, 4u},
+    {"PSLLD", 0x66u, 0x72u, 36u, kDestXmm, 1, 0, 1, 6u},
+    {"PSRLQ", 0x66u, 0x73u, 68u, kDestXmm, 1, 0, 1, 2u},
+    {"PSRLDQ", 0x66u, 0x73u, 18u, kDestXmm, 1, 0, 1, 3u},
+    {"PSLLQ", 0x66u, 0x73u, 68u, kDestXmm, 1, 0, 1, 6u},
+    {"PSLLDQ", 0x66u, 0x73u, 18u, kDestXmm, 1, 0, 1, 7u},
+#if !defined(__aarch64__)
+    {"PMOVMSKB", 0x66u, 0xD7u, 0u, kDestGpr, 1, 0, 0, 0u},
+#endif
 };
 #define FORM_COUNT (sizeof kForms / sizeof kForms[0])
 
@@ -129,6 +222,9 @@ static void seed(X86pCpu *cpu, uint8_t *guest, uint64_t *s) {
    when `rm` is negative. */
 static uint32_t put_insn(uint8_t *p, const Form *f, unsigned reg, int rm, uint8_t disp, uint8_t imm) {
   uint32_t n = 0;
+  if (f->group) {
+    reg = f->group;
+  }
   if (f->prefix) {
     p[n++] = f->prefix;
   }
@@ -146,6 +242,31 @@ static uint32_t put_insn(uint8_t *p, const Form *f, unsigned reg, int rm, uint8_
   return n;
 }
 
+#if defined(__aarch64__)
+/* A BLR ahead of the block's first RET. What follows that is the cold tail,
+   where the helper calls for NaN results belong. */
+static int calls_a_helper(const X86pJitBlock *blk) {
+  const uint8_t *b = (const uint8_t *)blk->entry;
+  for (size_t i = 0; i + 4u <= blk->host_bytes; i += 4u) {
+    uint32_t word;
+    memcpy(&word, b + i, sizeof word);
+    if (word == 0xD65F03C0u) {
+      return 0;
+    }
+    if ((word & 0xFFFFFC1Fu) == 0xD63F0000u) {
+      return 1;
+    }
+  }
+  return 0;
+}
+static int is_inline(const Form *f) {
+  (void)f;
+  return 1;
+}
+#else
+static int is_inline(const Form *f) {
+  return !f->arm_only;
+}
 /* MOV RAX, imm64 ; CALL RAX: a helper call. */
 static int calls_a_helper(const X86pJitBlock *blk) {
   const uint8_t *b = (const uint8_t *)blk->entry;
@@ -156,6 +277,7 @@ static int calls_a_helper(const X86pJitBlock *blk) {
   }
   return 0;
 }
+#endif
 
 /* Run the `insns` instructions of `len` bytes at CODE_AT in both engines. */
 static void
@@ -191,8 +313,8 @@ compare(uint8_t *guest, void *code, uint32_t len, unsigned insns, int inline_onl
   const X86pJitExit got = x86p_jit_enter(&blk, &cj);
   g_checks++;
   if (st != kX86pStepOk || got != kX86pJitExitUnsupported || ci.eip != cj.eip ||
-      memcmp(ci.reg, cj.reg, sizeof ci.reg) != 0 || memcmp(ci.xmm, cj.xmm, sizeof ci.xmm) != 0 ||
-      memcmp(interp, guest, GUEST_SIZE) != 0) {
+      memcmp(ci.reg, cj.reg, sizeof ci.reg) != 0 || x86p_eflags(&ci.flags) != x86p_eflags(&cj.flags) ||
+      memcmp(ci.xmm, cj.xmm, sizeof ci.xmm) != 0 || memcmp(interp, guest, GUEST_SIZE) != 0) {
     g_failed++;
     printf("    FAIL %s: interp %d, jit exit %d\n", what, (int)st, (int)got);
     for (int i = 0; i < 8; i++) {
@@ -229,11 +351,11 @@ static void test_each_form_is_the_host_instruction(uint8_t *guest, void *code) {
       const unsigned dest = f->dest == kDestGpr && reg == (unsigned)kX86pEsi ? (unsigned)kX86pEax : reg;
       char what[64];
       /* Scalar memory operands need no alignment. */
-      const int packed = f->prefix == 0u || f->prefix == 0x66u;
+      const int packed = f->arm_only || f->prefix == 0u || f->prefix == 0x66u;
       const uint8_t disp = (uint8_t)(next(&s) % 7u * 16u + (packed ? 0u : next(&s) % 8u));
       (void)snprintf(what, sizeof what, "%s %u,%s%d imm %u", f->name, dest, in_memory ? "mem " : "", rm, imm);
       const uint32_t len = put_insn(guest, f, dest, in_memory ? -1 : rm, in_memory ? disp : 0u, imm);
-      compare(guest, code, len, 1u, 1, &s, what);
+      compare(guest, code, len, 1u, is_inline(f), &s, what);
     }
   }
 }
@@ -243,6 +365,7 @@ static void test_runs_share_the_xmm_cache(uint8_t *guest, void *code) {
   for (unsigned round = 0; round < 6000u; round++) {
     const unsigned count = 2u + (unsigned)(next(&s) % 14u);
     uint32_t len = 0;
+    int all_inline = 1;
     char what[64];
     for (unsigned i = 0; i < count; i++) {
       const Form *f = &kForms[next(&s) % FORM_COUNT];
@@ -254,10 +377,35 @@ static void test_runs_share_the_xmm_cache(uint8_t *guest, void *code) {
       const uint8_t imm = (uint8_t)(f->imms ? next(&s) % (f->imms == 255u ? 256u : f->imms) : 0u);
       const int rm = (int)(next(&s) % 8u);
       const uint8_t disp = (uint8_t)(next(&s) % 7u * 16u);
+      all_inline &= is_inline(f);
       len += put_insn(guest + len, f, reg, in_memory ? -1 : rm, in_memory ? disp : 0u, imm);
     }
     (void)snprintf(what, sizeof what, "run %u of %u instructions", round, count);
-    compare(guest, code, len, count, 1, &s, what);
+    compare(guest, code, len, count, all_inline, &s, what);
+  }
+}
+
+/* A SETcc of every condition right after each compare: MOVed flags must read
+   the same from the registers the compare left as from the CPU state. */
+static void test_a_condition_after_a_compare(uint8_t *guest, void *code) {
+  uint64_t s = 0xC0A155ull;
+  for (unsigned round = 0; round < 6400u; round++) {
+    const unsigned cond = round % 16u;
+    uint32_t len = 0;
+    char what[64];
+    if (round & 16u) {
+      guest[len++] = 0x66u;
+    }
+    guest[len++] = 0x0Fu;
+    guest[len++] = (round & 32u) ? 0x2Eu : 0x2Fu;
+    guest[len++] = (uint8_t)(0xC0u | (next(&s) % 64u));
+    for (unsigned i = 0; i < 2u; i++) {
+      guest[len++] = 0x0Fu;
+      guest[len++] = (uint8_t)(0x90u | cond);
+      guest[len++] = (uint8_t)(0xC0u | (i ? 3u : 1u)); /* CL, then BL */
+    }
+    (void)snprintf(what, sizeof what, "compare and SETcc %u, twice", cond);
+    compare(guest, code, len, 3u, 0, &s, what);
   }
 }
 
@@ -272,6 +420,8 @@ int main(void) {
   test_each_form_is_the_host_instruction(guest, code);
   printf("test_runs_share_the_xmm_cache\n");
   test_runs_share_the_xmm_cache(guest, code);
+  printf("test_a_condition_after_a_compare\n");
+  test_a_condition_after_a_compare(guest, code);
   jit_x64_harness_code_free(code, CODE_CAP);
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

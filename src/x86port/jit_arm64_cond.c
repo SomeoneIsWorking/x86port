@@ -305,6 +305,45 @@ static void load_operands_aligned(X86pA64Emit *e, const X86pA64FlagRegs *regs, u
   load_aligned(e, kA64X1, FLAG_B, b, shift);
 }
 
+/* The bits of an explicit EFLAGS word a condition is the OR of; 0 for the
+   signed orderings, which compare SF with OF. */
+static uint32_t explicit_condition_mask(uint8_t cond) {
+  switch (cond & ~1u) {
+  case kX86pCondO:
+    return X86P_OF;
+  case kX86pCondB:
+    return X86P_CF;
+  case kX86pCondZ:
+    return X86P_ZF;
+  case kX86pCondBE:
+    return X86P_CF | X86P_ZF;
+  case kX86pCondS:
+    return X86P_SF;
+  case kX86pCondP:
+    return X86P_PF;
+  default:
+    return 0u;
+  }
+}
+
+/* An odd condition is its even neighbour's negation (cond.h). */
+static int emit_explicit_condition(X86pA64Emit *e, uint8_t cond, int held_in, X86pA64Cond *out_cc) {
+  const uint32_t mask = explicit_condition_mask(cond);
+  X86pA64Reg word = kA64X0;
+  if (mask == 0u) {
+    return 0;
+  }
+  if (held_in == X86P_A64_FLAG_IN_MEMORY) {
+    x86p_a64_emit_load32(e, kA64X0, CPU_REG, FLAG_A);
+  } else {
+    word = (X86pA64Reg)held_in;
+  }
+  x86p_a64_emit_mov_w_imm32(e, CARRY_REG, mask);
+  x86p_a64_emit_tst_w_w(e, word, CARRY_REG);
+  *out_cc = (cond & 1u) ? kA64CondEq : kA64CondNe;
+  return 1;
+}
+
 int x86p_a64_emit_condition_flags(X86pA64Emit *e,
                                   uint8_t cond,
                                   int last_kind,
@@ -323,6 +362,9 @@ int x86p_a64_emit_condition_flags(X86pA64Emit *e,
     regs = &in_memory;
   }
 
+  if (last_kind == (int)kX86pFlagsExplicit) {
+    return emit_explicit_condition(e, cond, regs->a, out_cc);
+  }
   if (last_w != 1 && last_w != 2 && last_w != 4) {
     return 0;
   }

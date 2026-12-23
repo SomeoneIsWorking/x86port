@@ -120,6 +120,16 @@ typedef struct X87Run {
   unsigned nstore;
 } X87Run;
 
+/* An inline SSE form's way out for a NaN result (jit_arm64_sse.c): the branch
+   that leaves, and what the helper call in the block's tail needs. */
+typedef struct X86pA64ColdSimd {
+  X86pA64EmitSite site;
+  size_t resume;
+  uint32_t shape;
+  uint32_t immediate;
+  int memory; /* HOSTPTR_REG holds the operand's address */
+} X86pA64ColdSimd;
+
 /*
  * Per-block emission state. The fault sites are collected rather than bound
  * as they are made, because they all jump to ONE stub emitted after the
@@ -186,6 +196,8 @@ typedef struct BlockCtx {
   size_t tail_reserve;
   int x87_double; /* X86pJitTranslateEnv.x87_double */
   X87Run x87_run;
+  X86pA64ColdSimd cold_simd[MAX_INSNS];
+  unsigned ncold_simd;
 } BlockCtx;
 
 /*
@@ -314,8 +326,10 @@ void emit_alu_helper(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 
 void emit_cpu_transfer(BlockCtx *c, uint8_t op);
 
-int simd_bits_is_emittable(const X86pInsn *insn);
-void emit_simd_bits(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+/* Emit an XMM form inline, or emit nothing and return 0 (jit_arm64_sse.c). */
+int emit_sse(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+/* The helper calls those forms branch to; part of the block's tail. */
+void emit_sse_tail(BlockCtx *c);
 
 int x87_register_is_emittable(const X86pInsn *insn);
 void emit_x87_register(BlockCtx *c, const X86pInsn *insn);
