@@ -27,6 +27,7 @@ runtime; explicit interpreter-only execution is a separately linked diagnostic.
 | S015 | Little Fighter 2 consumes the canonical JIT-only boundary and passes gameplay conformance | missing | Its Win32/DirectDraw seams and generated guest C are not yet migrated |
 | S016 | A WebAssembly product JIT backend is available | partial | Encoder, lowering, arena lifetime, storage and threaded host tests pass; raw x87 state forms, far/segment transfers and 16-bit forms still refuse, and browser consumer gameplay is unqualified |
 | S017 | Guest threads run translated code in parallel, each host thread with its own engine on the same guest memory (`x86p_jit_engine_set_parallel`): locked forms are host atomics, and integer accesses keep x86 memory order on ARM64 | partial | `test_jit_parallel` on x64 and an ARM64 phone: every locked form against the interpreter at every alignment, no update lost between four threads, no store seen out of order; x87 and SSE operands are ordered only by the integer accesses around them; the WebAssembly backend has no such mode |
+| S018 | The distance between translated code and a static recompilation of the same functions is measured and small (G005) | missing | No comparison exists yet |
 
 Host CI, started by hand, runs the asset-free graph on Linux x86-64 (Clang, plus a binary128
 `long double` model matching Android x86-64), macOS x86-64 and arm64 (Apple

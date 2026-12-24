@@ -112,3 +112,32 @@ Success conditions:
   copying its implementation.
 
 Contributing state items: S006, S009–S012, S014, S015.
+
+## G005 — Translated code is nearly as fast as a static recompilation
+
+A game run through the JIT costs almost what the same game would cost if its
+code had been turned into C ahead of time and optimised by a compiler, and less
+where knowledge of the game allows it.
+
+Why it matters: running from the player's own binary is only worth keeping if
+the player does not pay for it in frame rate. If this cannot be reached, a
+return to static recompilation is the alternative.
+
+Success conditions:
+
+- The distance is a measured number: hot functions of real games, replayed with
+  recorded inputs, against C of the same functions built with optimisation, in
+  instructions and cycles a call on x64 and ARM64, weighted by how hot each is.
+- That weighted distance is small, and each remaining part of it has a named
+  cause.
+- Facts a compiler cannot know (reduced x87 precision, a fixed mode or pointer,
+  a call with one target, memory that never holds code) can be declared by a
+  game's port and used by the translator. Each declared fact has a mode that
+  checks it while the game runs.
+
+Constraints and non-goals:
+
+- Static output is the yardstick, not the ceiling, and never enters a product.
+- No fact about a title is written into `x86port` itself.
+
+Contributing state items: S018.
