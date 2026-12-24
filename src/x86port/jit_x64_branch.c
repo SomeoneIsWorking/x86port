@@ -317,6 +317,16 @@ uint64_t x86p_jit_chain_transfer_limit(void) {
   return UINT64_MAX;
 }
 
+/* x64 blocks stand alone: their way in and out is a few short pushes. */
+size_t x86p_jit_emit_shared(const X86pMem *mem, X86pJitChain *chain, void *code, size_t cap, X86pJitShared *out) {
+  (void)mem;
+  (void)chain;
+  (void)code;
+  (void)cap;
+  (void)out;
+  return 0u;
+}
+
 size_t x86p_jit_chain_entry_offset(void) {
   uint8_t prologue[32];
   X86pEmit e;

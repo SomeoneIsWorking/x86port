@@ -131,18 +131,28 @@ const char *x86p_jit_status_name(X86pJitStatus s);
 #define X86P_JIT_EPILOGUE_BYTES 640u
 /* The frame the block opens before its first instruction: at most eight
    pushes, the stack adjustment and the CPU pointer move -- 19 bytes on Win64;
-   on ARM64 six general and four floating register pairs, the CPU pointer move,
-   the four-instruction load of the mapping's base and four loads of the guest's
-   registers, 76 bytes. Enforced like
+   on ARM64 two instructions to the shared way in and the budget's four. Enforced like
    the two bounds above. Leaving it out of the minimum let a region with less
    than this to spare above the other two translate nothing and be refused as
    unsupported instead of flushed. */
+#if defined(__aarch64__)
+#define X86P_JIT_PROLOGUE_BYTES 32u
+#else
 #define X86P_JIT_PROLOGUE_BYTES 80u
+#endif
+/* The most a backend's X86pJitShared set takes; a block translated without one
+   carries its own. 0 where blocks always stand alone. */
+#if defined(__aarch64__)
+#define X86P_JIT_SHARED_BYTES 352u
+#else
+#define X86P_JIT_SHARED_BYTES 0u
+#endif
 /* Storing every register a block kept back: seven dword stores and eight
    sixteen-byte ones on x64. */
 #define X86P_JIT_WRITE_BACK_BYTES 112u
 #define X86P_JIT_MIN_BLOCK_BYTES                                                                                       \
-  (X86P_JIT_PROLOGUE_BYTES + X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_WRITE_BACK_BYTES + X86P_JIT_EPILOGUE_BYTES)
+  (X86P_JIT_PROLOGUE_BYTES + X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_WRITE_BACK_BYTES + X86P_JIT_EPILOGUE_BYTES +    \
+   X86P_JIT_SHARED_BYTES)
 
 typedef struct X86pJitBlock {
   void *entry;        /* host address to call; see x86p_jit_enter */
@@ -403,6 +413,40 @@ typedef struct X86pJitLeafSites X86pJitLeafSites;
  * A backend that does not chain or call leaves ignores those fields; the
  * dispatcher then runs every call the ordinary way.
  */
+/*
+ * WHERE GUEST FLAGS MAY BE FORGOTTEN BETWEEN BLOCKS. With `readable`, a block of
+ * a guarded whole-space mapping does not store flags that the blocks after it
+ * overwrite before anything reads them. The translator then decodes at branch
+ * targets the guest may never reach, and `readable` says whether the `bytes` at
+ * `eip` can be read at all. Code reached that way does not count as the block's:
+ * a target rewritten to read its caller's flags reads stale ones unless the
+ * block is invalidated too.
+ */
+typedef int (*X86pJitReadableFn)(uint32_t eip, uint32_t bytes, void *user);
+typedef struct X86pJitFlagFlow {
+  X86pJitReadableFn readable; /* NULL: every block stores the flags it leaves */
+  void *user;
+} X86pJitFlagFlow;
+
+/*
+ * CODE EVERY BLOCK BRANCHES TO, for one mapping and one chain: how the
+ * dispatcher gets in and how an exit gives up. The storage emits a set into each
+ * stretch of code memory with x86p_jit_emit_shared and names it in the
+ * environment. `at` is where it was written; a block written into the same
+ * stretch is as far from it wherever the two run. The rest are offsets.
+ */
+typedef struct X86pJitShared {
+  const uint8_t *at;
+  const void *mem_host;
+  const X86pJitChain *chain;
+  uint32_t enter, probe, miss, spent, leave_frame, call, simd_call;
+  size_t bytes;
+} X86pJitShared;
+
+/* The set's bytes, at most X86P_JIT_SHARED_BYTES, or 0 from a backend without
+   one, whose blocks then stand alone. */
+size_t x86p_jit_emit_shared(const X86pMem *mem, X86pJitChain *chain, void *code, size_t cap, X86pJitShared *out);
+
 typedef struct X86pJitTranslateEnv {
   X86pJitBoundaryFn boundary;
   void *boundary_user;
@@ -412,6 +456,8 @@ typedef struct X86pJitTranslateEnv {
   X86pJitLeafSites *leaf_sites;
   int x87_double;
   int parallel;
+  X86pJitFlagFlow flag_flow;
+  const X86pJitShared *shared; /* NULL: the block stands alone */
 } X86pJitTranslateEnv;
 
 /* As x86p_jit_translate, in the environment `env` (which may be NULL: that is

@@ -278,14 +278,17 @@ static void test_words_match_the_assembler(void) {
   CHECK_WORD("str d1, [x11, #8]", 0xFD000561u, x86p_a64_emit_store_v(&e, 8u, kA64X11, 8, 1u));
   CHECK_WORD("ldr q1, [x19, #432]", 0x3DC06E61u, x86p_a64_emit_load_v(&e, 16u, 1u, kA64X19, 432));
   CHECK_WORD("str q1, [x11, #432]", 0x3D806D61u, x86p_a64_emit_store_v(&e, 16u, kA64X11, 432, 1u));
+  CHECK_WORD("ldur q1, [x19, #8]", 0x3CC08261u, x86p_a64_emit_load_v(&e, 16u, 1u, kA64X19, 8));
+  CHECK_WORD("stur s1, [x11, #-4]", 0xBC1FC161u, x86p_a64_emit_store_v(&e, 4u, kA64X11, -4, 1u));
+  CHECK_WORD("ldur d1, [x11, #-256]", 0xFC500161u, x86p_a64_emit_load_v(&e, 8u, 1u, kA64X11, -256));
 }
 
 static void test_what_cannot_be_encoded_is_refused(void) {
   CHECK_REFUSED(x86p_a64_emit_vector_shift(&e, kA64VShl, 2u, 1u, 2u, 32u));
   CHECK_REFUSED(x86p_a64_emit_vector_shift(&e, kA64VUshr, 2u, 1u, 2u, 0u));
   CHECK_REFUSED(x86p_a64_emit_vector_shift(&e, kA64VSshr, 1u, 1u, 2u, 17u));
-  CHECK_REFUSED(x86p_a64_emit_load_v(&e, 16u, 1u, kA64X19, 8));
-  CHECK_REFUSED(x86p_a64_emit_store_v(&e, 4u, kA64X19, -4, 1u));
+  CHECK_REFUSED(x86p_a64_emit_load_v(&e, 16u, 1u, kA64X19, 264));
+  CHECK_REFUSED(x86p_a64_emit_store_v(&e, 4u, kA64X19, -260, 1u));
   CHECK_REFUSED(x86p_a64_emit_load_v(&e, 4u, 1u, kA64X19, 4 * 4096));
 }
 

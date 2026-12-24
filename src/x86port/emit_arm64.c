@@ -29,6 +29,7 @@ void x86p_a64_emit_init(X86pA64Emit *e, void *buf, size_t cap) {
   e->fwd_at = SIZE_MAX;
   e->fwd_disp = 0;
   e->fwd_base = kA64X0;
+  x86p_a64_emit_forget_bases(e);
   e->fwd_src = kA64X0;
   memset(&e->window, 0, sizeof e->window);
   memset(&e->vectors, 0, sizeof e->vectors);
@@ -209,6 +210,11 @@ ldst_unsigned(X86pA64Emit *e, uint32_t base_word, X86pA64Reg rt, X86pA64Reg rn, 
     put32(e, base_word | (imm << 10) | ((uint32_t)rn << 5) | (uint32_t)rt);
     return;
   }
+  if (disp >= -256 && disp <= 255) {
+    /* The unscaled form (LDUR, STUR): bit 24 clear, imm9 in bits 20:12. */
+    put32(e, (base_word & ~0x01000000u) | (((uint32_t)disp & 0x1FFu) << 12) | ((uint32_t)rn << 5) | (uint32_t)rt);
+    return;
+  }
   materialize_address(e, A64_SCRATCH, rn, disp);
   put32(e, base_word | (0u << 10) | ((uint32_t)A64_SCRATCH << 5) | (uint32_t)rt);
 }
@@ -284,11 +290,44 @@ void x86p_a64_emit_window_store(X86pA64Emit *e) {
   pairs(e, 0x29000000u); /* STP Wt, Wt2, [Xn, #imm] */
 }
 
+X86pA64Reg x86p_a64_emit_base(X86pA64Emit *e, unsigned word, int *held) {
+  X86pA64Bases *b = &e->bases;
+  unsigned i;
+  for (i = 0; i < 2u; i++) {
+    if (b->word[i] == (int8_t)word) {
+      *held = 1;
+      b->oldest = (uint8_t)(1u - i);
+      return i ? kA64X17 : kA64X16;
+    }
+  }
+  i = b->word[0] < 0 ? 0u : b->word[1] < 0 ? 1u : b->oldest;
+  *held = 0;
+  b->word[i] = (int8_t)word;
+  b->oldest = (uint8_t)(1u - i);
+  return i ? kA64X17 : kA64X16;
+}
+
+void x86p_a64_emit_forget_bases(X86pA64Emit *e) {
+  e->bases.word[0] = -1;
+  e->bases.word[1] = -1;
+}
+
+int x86p_a64_emit_bases_held(const X86pA64Emit *e) {
+  return e->bases.word[0] >= 0 || e->bases.word[1] >= 0;
+}
+
 void x86p_a64_emit_window_load(X86pA64Emit *e) {
+  x86p_a64_emit_forget_bases(e);
   pairs(e, 0x29400000u); /* LDP Wt, Wt2, [Xn, #imm] */
 }
 
 void x86p_a64_emit_window_wrote(X86pA64Emit *e, unsigned word) {
+  if (e->bases.word[0] == (int8_t)(word & 7u)) {
+    e->bases.word[0] = -1;
+  }
+  if (e->bases.word[1] == (int8_t)(word & 7u)) {
+    e->bases.word[1] = -1;
+  }
   if (e->window.on && e->window.through) {
     ldst_unsigned(e, STR_W_BASE, e->window.host[word & 7u], e->window.base, e->window.disp + (int32_t)(word * 4u), 4);
   }
@@ -649,9 +688,9 @@ void x86p_a64_emit_lsr_w_imm(X86pA64Emit *e, X86pA64Reg dst, uint8_t count) {
   bitfield(e, 2u /* UBFM */, dst, dst, count & 31u, 31u);
 }
 
-void x86p_a64_emit_add_x_w_uxtw(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset) {
-  /* ADD (extended register), 64-bit, option UXTW (010 in bits 15:13), no shift. */
-  put32(e, 0x8B204000u | ((uint32_t)offset << 16) | ((uint32_t)base << 5) | (uint32_t)dst);
+void x86p_a64_emit_add_x_x_x(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset) {
+  /* ADD (shifted register), 64-bit, no shift. */
+  put32(e, 0x8B000000u | ((uint32_t)offset << 16) | ((uint32_t)base << 5) | (uint32_t)dst);
 }
 
 void x86p_a64_emit_shift_w_w(X86pA64Emit *e, X86pA64Shift op, X86pA64Reg dst, X86pA64Reg src, X86pA64Reg count) {
@@ -1009,7 +1048,13 @@ void x86p_a64_emit_bind(X86pA64Emit *e, X86pA64EmitSite site) {
   x86p_a64_emit_bind_to(e, site, e->len);
 }
 
+size_t x86p_a64_emit_resume(X86pA64Emit *e) {
+  e->fwd_at = SIZE_MAX;
+  return e->len;
+}
+
 size_t x86p_a64_emit_label(X86pA64Emit *e) {
+  x86p_a64_emit_forget_bases(e);
   e->fwd_at = SIZE_MAX;
   return e->len;
 }
@@ -1019,6 +1064,9 @@ void x86p_a64_emit_bind_to(X86pA64Emit *e, X86pA64EmitSite site, size_t target) 
   uint32_t word;
   if (target == e->fwd_at) {
     e->fwd_at = SIZE_MAX;
+  }
+  if (target == e->len) {
+    x86p_a64_emit_forget_bases(e);
   }
   if (e->overflow || site.at + 4 > e->len || target > e->len) {
     e->overflow = 1;
@@ -1058,6 +1106,32 @@ void x86p_a64_emit_bind_to(X86pA64Emit *e, X86pA64EmitSite site, size_t target) 
   }
   memcpy(e->buf + site.at, &word, 4);
   e->sites_bound++;
+}
+
+void x86p_a64_emit_bind_far(X86pA64Emit *e, X86pA64EmitSite site, const uint8_t *target) {
+  uint32_t word;
+  int64_t delta;
+  if (e->overflow || site.at + 4 > e->len) {
+    e->overflow = 1;
+    return;
+  }
+  memcpy(&word, e->buf + site.at, 4);
+  delta = (int64_t)((uintptr_t)target - (uintptr_t)(e->buf + site.at));
+  if ((word & 0x7C000000u) != 0x14000000u || (delta & 3) != 0 || delta < -(1 << 27) || delta >= (1 << 27)) {
+    e->overflow = 1;
+    return;
+  }
+  word = (word & 0xFC000000u) | ((uint32_t)(delta / 4) & 0x03FFFFFFu);
+  memcpy(e->buf + site.at, &word, 4);
+  e->sites_bound++;
+}
+
+void x86p_a64_emit_adr(X86pA64Emit *e, X86pA64Reg dst, int32_t disp) {
+  if (disp < -(1 << 20) || disp >= (1 << 20)) {
+    e->overflow = 1;
+    return;
+  }
+  put32(e, 0x10000000u | (((uint32_t)disp & 3u) << 29) | ((((uint32_t)disp >> 2) & 0x7FFFFu) << 5) | (uint32_t)dst);
 }
 
 int x86p_a64_emit_sites_bound(const X86pA64Emit *e) {
@@ -1100,6 +1174,7 @@ void x86p_a64_emit_ret(X86pA64Emit *e) {
 void x86p_a64_emit_blr(X86pA64Emit *e, X86pA64Reg target) {
   x86p_a64_emit_vectors_before_call(e);
   put32(e, 0xD63F0000u | ((uint32_t)target << 5));
+  x86p_a64_emit_forget_bases(e);
   x86p_a64_emit_vectors_after_call(e);
 }
 

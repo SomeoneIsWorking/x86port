@@ -897,7 +897,7 @@ static void test_a_loop_fits_a_minimal_buffer(void) {
   memcpy(g_space + CODE_AT, kProgram, sizeof kProgram);
   const X86pMem mem = whole_space(16u);
   unsigned looped = 0, plain = 0;
-#if X86P_JIT_GPR_CHECK
+#if X86P_JIT_GPR_CHECK && !defined(__aarch64__)         /* which defers nothing */
   const size_t least = X86P_JIT_MIN_BLOCK_BYTES + 640u; /* its comparisons after a write-back */
 #else
   const size_t least = X86P_JIT_MIN_BLOCK_BYTES;
@@ -1016,7 +1016,10 @@ static void test_loops_match_the_interpreter(void) {
     run->last = CODE_AT;
     const X86pJitExit got = x86p_jit_enter(&blk, &cj);
     CHECK(run->last == CODE_AT);
-    CHECK(run->budget == (blk.loops ? left : 100u));
+    /* A spent budget is 0, or 1 again from a backend that takes the refused
+       transfer back: the dispatcher counts the same either way. */
+    const uint64_t rest = run->budget ? run->budget : 1u;
+    CHECK(rest == (!blk.loops ? 100u : left ? left : 1u));
     x86p_jit_chain_reset(chain);
     g_checks++;
     if (st != kX86pStepOk || got != kX86pJitExitBlockEnd || !same(&ci, &cj) ||

@@ -168,11 +168,22 @@ static X86pJitStatus translate_bounded(const X86pMem *mem,
     return kX86pJitOutOfSpace;
   }
   g_code_published = 0;
-  status = x86p_jit_translate_bounded(mem, eip, code, code_cap, env, block, reason, reason_len);
+  /* Every other block of a roomy buffer branches to a shared set at its end, as
+     a storage's do; the rest stand alone. */
+  X86pJitTranslateEnv with_shared = *env;
+  X86pJitShared shared;
+  static unsigned turns;
+  const size_t set_at = g_code_region.size - X86P_JIT_SHARED_BYTES;
+  if (code_cap >= 16384u && code_cap <= g_code_region.size && ++turns % 2u == 0u &&
+      x86p_jit_emit_shared(mem, env->chain, g_code_region.write + set_at, X86P_JIT_SHARED_BYTES, &shared) != 0u) {
+    with_shared.shared = &shared;
+    code_cap = code_cap < set_at ? code_cap : set_at;
+  }
+  status = x86p_jit_translate_bounded(mem, eip, code, code_cap, &with_shared, block, reason, reason_len);
   if (status != kX86pJitOk) {
     return status;
   }
-  if (jc_code_publish(&g_code_region, block->host_bytes) != kJcCodeOk) {
+  if (jc_code_publish(&g_code_region, with_shared.shared ? g_code_region.size : block->host_bytes) != kJcCodeOk) {
     snprintf(reason, reason_len, "could not publish translated code");
     return kX86pJitOutOfSpace;
   }

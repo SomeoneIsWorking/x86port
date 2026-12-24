@@ -43,6 +43,7 @@ struct X86pJitEngine {
   int run_state_set;
   uint32_t run_state;
   int parallel; /* X86pJitTranslateEnv.parallel */
+  X86pJitFlagFlow flag_flow;
   /* Exit slots for chained transfers, or NULL where the backend does not
      chain; `chain_entry` is where a transfer enters a translation. */
   X86pJitChain *links;
@@ -612,7 +613,9 @@ static void *translate_at(X86pJitEngine *e,
                                    e->leaf_sites,
                                    cpu->x87.double_arith && !cpu->x87.op_census &&
                                        x86p_x87_double_control_applies(cpu->x87.control),
-                                   e->parallel};
+                                   e->parallel,
+                                   e->flag_flow,
+                                   NULL}; /* the storage names its shared code */
   *st = x86p_jit_storage_translate(e->storage, e->mem, eip, &env, &blk, reason, reason_len);
   if (*st != kX86pJitOk) {
     if (e->links) {
@@ -688,8 +691,8 @@ typedef struct ChainPending {
 } ChainPending;
 
 /* Transfers the call just made, from what it left of `allowed`: each one
-   stepped the budget, and one that found it at 1 stepped it to 0 and returned
-   instead of transferring. */
+   stepped the budget, and one that found it at 1 returned instead of
+   transferring, leaving it at 0 or, having taken the step back, at 1. */
 static uint64_t chained_transfers(const X86pJitChainRun *run, uint64_t allowed) {
   return allowed - run->budget - (run->budget == 0u ? 1u : 0u);
 }
@@ -733,6 +736,19 @@ int x86p_jit_engine_set_parallel(X86pJitEngine *e, int parallel, char *reason, u
     return 0;
   }
   e->parallel = parallel;
+  return 1;
+}
+
+int x86p_jit_engine_set_flag_flow(X86pJitEngine *e, const X86pJitFlagFlow *flow, char *reason, unsigned reason_len) {
+  if (!e || !flow) {
+    say(reason, reason_len, "null argument");
+    return 0;
+  }
+  if (e->stats.blocks_translated != 0u) {
+    say(reason, reason_len, "flags to forget are declared before the first translation");
+    return 0;
+  }
+  e->flag_flow = *flow;
   return 1;
 }
 

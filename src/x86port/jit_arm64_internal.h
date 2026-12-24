@@ -35,6 +35,7 @@
  * address instead of the one just computed.
  */
 #define EA_REG kA64X10      /* the guest effective address, 32-bit */
+#define RUN_REG kA64Fp      /* the chain's run header (X86pJitChainRun), where the block has one */
 #define HOSTPTR_REG kA64X11 /* the host address it maps to */
 #define FAULTPC_REG kA64X12 /* guest EIP to report if the access faults */
 /*
@@ -145,6 +146,12 @@ typedef struct X87Run {
   unsigned nstore;
 } X87Run;
 
+/* A guest operand's host address: `base` and the displacement its access adds. */
+typedef struct X86pA64HostAt {
+  X86pA64Reg base;
+  int32_t disp;
+} X86pA64HostAt;
+
 /* An inline SSE form's way out for a NaN result (jit_arm64_sse.c): the branch
    that leaves, and what the helper call in the block's tail needs. */
 typedef struct X86pA64ColdSimd {
@@ -152,7 +159,9 @@ typedef struct X86pA64ColdSimd {
   size_t resume;
   uint32_t shape;
   uint32_t immediate;
-  int memory;    /* HOSTPTR_REG holds the operand's address */
+  int memory; /* the operand is in memory, at: */
+  X86pA64HostAt at;
+  int bases;     /* X16 or X17 holds a base the way back uses */
   uint8_t dirty; /* X86pA64Vectors.dirty at the branch */
   uint8_t valid; /* X86pA64Vectors.valid at `resume` */
 } X86pA64ColdSimd;
@@ -165,6 +174,7 @@ typedef struct X86pA64ColdSimd {
  */
 typedef struct X86pA64SunkFlags {
   int on;
+  int compare; /* NZCV holds them, as an FCMP left it, and the registers nothing */
   X86pA64Reg a;
   X86pA64Reg b;
   X86pA64Reg r;
@@ -197,6 +207,10 @@ typedef struct SideExit {
   uint8_t vectors;        /* and the XMM registers: X86pA64Vectors.dirty */
 } SideExit;
 
+/* Where an exit whose slot does not lead to its address goes: to the probe with
+   the address in W0, or back to the dispatcher, the slot saying where to. */
+typedef enum X86pA64Way { kWayProbe, kWayMiss } X86pA64Way;
+
 /*
  * Per-block emission state. The fault sites are collected rather than bound
  * as they are made, because they all jump to ONE stub emitted after the
@@ -217,8 +231,13 @@ typedef struct BlockCtx {
      SETcc right after a CMP reads the registers it would otherwise reload. */
   X86pA64FlagRegs flag_regs_out;
   X86pA64FlagRegs flag_regs_in;
-  /* Set for an ALU form that may leave its tuple in `sunk`. */
+  /* Set for a flag writer that may leave its tuple in `sunk`, for a Jcc on
+     `sink_cond`. */
   int sink_flags;
+  uint8_t sink_cond;
+  /* Set for an INC or DEC whose preserved CF nothing reads: the Jcc after it
+     does not, and both its ways on overwrite the flags unread. */
+  int carry_unread;
   X86pA64SunkFlags sunk;
   uint32_t eip; /* the block's own address */
   size_t loop_head;
@@ -233,14 +252,17 @@ typedef struct BlockCtx {
   X86pJitChain *chain;
   unsigned chain_exits;
   unsigned chain_exits_unslotted;
-  /* Exits that missed their slot and jump to the block's one probe. */
-  X86pA64EmitSite chain_probes[4];
-  unsigned nchain_probes;
-  /* Branches to the block's one return from a chained exit, with W4 naming
-     the pending slot (jit_arm64_branch.c): each exit's miss and transfer
-     checks, and the probe's. */
-  X86pA64EmitSite chain_leaves[32];
-  unsigned nchain_leaves;
+  /* Exits' ways out, to the shared code. */
+  struct {
+    X86pA64EmitSite at;
+    X86pA64Way way;
+  } ways[MAX_SIDE_EXITS + 6u];
+  unsigned nways;
+  /* The set the block branches to, or NULL when it carries its own; and the
+     head's branch there. */
+  const X86pJitShared *shared;
+  X86pA64EmitSite enter;
+  X86pA64EmitSite spent; /* the head refusing a transfer the budget is out for */
   /* Leaves (X86pJitLeafFn), only with `chain`: a leaf returns into the block
      through a chained exit. */
   X86pJitLeafResolveFn leaf;
@@ -279,6 +301,7 @@ typedef struct BlockCtx {
   X87Run x87_run;
   X86pA64ColdSimd cold_simd[MAX_INSNS];
   unsigned ncold_simd;
+  X86pA64HostAt host_at; /* the last SSE source read from memory (emit_host_operand) */
 } BlockCtx;
 
 /*
@@ -288,6 +311,10 @@ typedef struct BlockCtx {
  * must be refused.
  */
 void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
+
+/* The same for one load or store of `w` bytes, in whatever register the address
+   is in, less the displacement that access takes as its own. */
+X86pA64HostAt emit_host_operand(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
 
 /* Its parts, for an address no operand spells: EA_REG = the linear address of
    `o`, then HOSTPTR_REG for the `w` bytes at EA_REG. */
@@ -333,6 +360,9 @@ void emit_record_flags(BlockCtx *c, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, in
 /* Record the EFLAGS word of the floating-point compare NZCV holds, as COMISS
    and FCOMI leave it. Writes W0-W2. */
 void emit_record_compare(BlockCtx *c);
+/* The same flags left in NZCV, for the Jcc that follows to read there
+   (x86p_a64_condition_after_fcmp). */
+void emit_sink_compare(BlockCtx *c);
 
 /* ---- calling a host helper ------------------------------------------------
  * The AAPCS64 counterpart of x64's repeated "mov r64,imm64; call r64"
@@ -344,8 +374,18 @@ static inline void emit_call(X86pA64Emit *e, void *fn) {
   x86p_a64_emit_blr(e, kA64X9);
 }
 
-/* A helper that reads or writes the guest's registers through the CPU. */
+/* Call the routine `at` bytes into the block's shared set (jit_arm64_shared.c),
+   around which the block keeps its XMM registers. */
+void emit_shared_call(X86pA64Emit *e, uint32_t at);
+
+/* A helper that reads or writes the guest's registers through the CPU. The
+   shared set stores and loads them for every such call. */
 static inline void emit_cpu_call(X86pA64Emit *e, void *fn) {
+  if (e->routines) {
+    x86p_a64_emit_mov_x_imm64(e, kA64X9, (uint64_t)(uintptr_t)fn);
+    emit_shared_call(e, e->routines->call);
+    return;
+  }
   x86p_a64_emit_window_store(e);
   emit_call(e, fn);
   x86p_a64_emit_window_load(e);
@@ -404,14 +444,17 @@ static inline X86pA64Reg emit_reg_value(X86pA64Emit *e, const X86pOperand *o, in
  * blocks they are in X86pCpu.
  */
 
-/* Block entry and exits (jit_arm64_branch.c). A transfer enters a block past
-   its prologue, so the prologue is emitted there too. It opens the window;
-   `through` when memory is observed. */
-void emit_prologue(X86pA64Emit *e, uint64_t mem_base, int through);
+/* What a block shares with every other (jit_arm64_shared.c). The head, which the
+   dispatcher enters and a transfer skips, opens the window; `through` when
+   memory is observed. The ways are the last of the block: its branches to the
+   probe, the leave and the return, and the set itself where `shared` is NULL. */
+void emit_block_head(BlockCtx *c, int through);
+void emit_shared_ways(BlockCtx *c);
+
+/* Block exits (jit_arm64_branch.c). */
 /* Return X0 to the dispatcher: a branch to the tail's one frame return, which
    stores the guest's registers and leaves the frame the prologue opened. */
 void emit_frame_return(BlockCtx *c);
-void emit_return_tail(BlockCtx *c);
 void emit_epilogue(BlockCtx *c, uint32_t next_eip, X86pJitExit exit);
 void emit_epilogue_from(BlockCtx *c, X86pA64Reg eip_reg, X86pJitExit exit);
 /* The exit to a guest EIP, chained through a slot when the block has them. */
@@ -439,9 +482,11 @@ int block_wants_x86_math(const BlockCtx *c);
 /* Decode the instruction at `pc`; `avail` is the mapped bytes there. */
 int decode_at(const X86pMem *mem, uint32_t pc, X86pInsn *insn, uint32_t *avail);
 /* Leave for `target` where the condition holds and go on otherwise; `flags_dead`
-   when the block overwrites the flags unread after it, so that the exit alone
-   may store the sunk ones. Returns whether it does. */
-int emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w, int flags_dead);
+   when they are overwritten unread on the way on, so that the exit alone may
+   store the sunk ones, and `exit_flags_dead` when they are at `target` too.
+   Returns whether the tuple in X86pCpu is still the one from before them. */
+int emit_jcc_side(
+    BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w, int flags_dead, int exit_flags_dead);
 void emit_loop_back(BlockCtx *c);
 /* The side exits; part of the block's tail. */
 void emit_side_exits(BlockCtx *c);
@@ -450,8 +495,10 @@ void emit_tail_routines(BlockCtx *c);
 void emit_loop(BlockCtx *c, const X86pInsn *insn, uint32_t target, uint32_t next);
 
 /* Jcc and SETcc (jit_arm64_cond.c): the condition read off the host flags
-   when the block knows who wrote them (`last_kind`, `last_w`), else x86p_cond. */
-void emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, int last_kind, int last_w);
+   when the block knows who wrote them (`last_kind`, `last_w`), else x86p_cond.
+   With `flags_dead`, both successors overwrite the flags unread. */
+void emit_jcc(
+    BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, int last_kind, int last_w, int flags_dead);
 void emit_setcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w);
 
 void emit_cmovcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_kind, int last_w);

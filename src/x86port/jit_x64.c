@@ -881,7 +881,8 @@ static X86pJitStatus translate(const X86pMem *mem,
                                            X87_FLUSH_BYTES,
                                        code_cap,
                                        can_emit,
-                                       plan_defers_writes(&ctx.plan)};
+                                       plan_defers_writes(&ctx.plan),
+                                       NULL};
 
     /* Whether what this instruction does to the flags is overwritten unread. */
     const int flags_dead = flags_may_die(&insn) && x86p_jit_flag_write_is_dead(&flag_scan, pc + insn.length);

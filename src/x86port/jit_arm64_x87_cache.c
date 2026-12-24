@@ -241,14 +241,14 @@ static int result_dreg(BlockCtx *c) {
    is one more refusal. */
 static void load_operand(BlockCtx *c, X87Slow *refusals, const X86pOperand *o, uint32_t eip) {
   const unsigned before = c->nfaults;
-  emit_mem_prepare_w(c, o, eip, o->size);
+  const X86pA64HostAt at = emit_host_operand(c, o, eip, o->size);
   while (c->nfaults > before) {
     x87_refuse(c, refusals, c->faults[--c->nfaults]);
   }
   if (o->size == 8) {
-    x86p_a64_emit_load64(c->e, X87_BITS_REG, HOSTPTR_REG, 0);
+    x86p_a64_emit_load64(c->e, X87_BITS_REG, at.base, at.disp);
   } else {
-    emit_load_w(c->e, X87_BITS_REG, HOSTPTR_REG, 0, o->size);
+    emit_load_w(c->e, X87_BITS_REG, at.base, at.disp, o->size);
   }
 }
 
@@ -370,14 +370,14 @@ static void form_store_mem(BlockCtx *c, const X86pInsn *insn, uint32_t eip, X87S
   } else {
     x87_double_to_single_bits(c, r, host_d(s), s->exact);
   }
-  emit_mem_prepare_w(c, o, eip, o->size);
+  const X86pA64HostAt at = emit_host_operand(c, o, eip, o->size);
   while (c->nfaults > before) {
     x87_refuse(c, r, c->faults[--c->nfaults]);
   }
   if (o->size == 8) {
-    x86p_a64_emit_store64(e, HOSTPTR_REG, 0, CARRY_REG);
+    x86p_a64_emit_store64(e, at.base, at.disp, CARRY_REG);
   } else {
-    x86p_a64_emit_store32(e, HOSTPTR_REG, 0, CARRY_REG);
+    x86p_a64_emit_store32(e, at.base, at.disp, CARRY_REG);
   }
   pops(c, insn->x87_pops);
 }

@@ -41,9 +41,15 @@ void x86p_a64_emit_vector_shift(
   x86p_a64_emit_vector(e, base | (immediate << 16), vd, vn, 0u);
 }
 
-/* The scaled unsigned-offset form; every caller's offset is a register's place
-   in X86pCpu or 0, so another offset is a mistake and refused. */
+/* The scaled unsigned-offset form, else the unscaled one of 9 signed bits;
+   an offset neither holds is a caller's mistake and refused. */
 static void access(X86pA64Emit *e, uint32_t word, unsigned bytes, unsigned vreg, X86pA64Reg base, int32_t disp) {
+  if (!x86p_a64_emit_in_window(e, base, disp, bytes) && disp >= -256 && disp <= 255 &&
+      (disp < 0 || (uint32_t)disp % bytes != 0u)) {
+    /* LDUR and STUR: bit 24 clear, imm9 in bits 20:12. */
+    x86p_a64_emit_vector(e, (word & ~0x01000000u) | (((uint32_t)disp & 0x1FFu) << 12), vreg, (unsigned)base, 0u);
+    return;
+  }
   if (x86p_a64_emit_in_window(e, base, disp, bytes) || disp < 0 || (uint32_t)disp % bytes != 0u ||
       (uint32_t)disp / bytes > 4095u) {
     e->overflow = 1;

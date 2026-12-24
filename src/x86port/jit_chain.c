@@ -160,6 +160,11 @@ void x86p_jit_chain_set_miss(X86pJitChain *chain, int64_t slot, size_t offset) {
   chain->slots[slot].miss = (void *)(uintptr_t)offset; /* NOLINT(performance-no-int-to-ptr) */
 }
 
+void x86p_jit_chain_describe(X86pJitChain *chain, int64_t slot, uint32_t target, uint32_t owner) {
+  chain->slots[slot].target = target;
+  chain->slots[slot].owner = owner;
+}
+
 void x86p_jit_chain_place(X86pJitChain *chain, size_t claimed, void *exec) {
   size_t i;
   for (i = claimed; i < chain->claimed; i++) {

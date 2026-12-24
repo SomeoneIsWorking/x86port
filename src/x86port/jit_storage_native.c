@@ -31,6 +31,7 @@ struct X86pJitStorage {
   size_t used;          /* bytes written into the current chunk */
   size_t retired_bytes; /* bytes written into chunks before the current one */
   size_t capacity;
+  X86pJitShared shared; /* in the current chunk, or no bytes */
 };
 
 const char *x86p_jit_storage_mechanism(void) {
@@ -191,6 +192,7 @@ void x86p_jit_storage_reset(X86pJitStorage *storage) {
   storage->current = 0u;
   storage->used = 0u;
   storage->retired_bytes = 0u;
+  storage->shared.bytes = 0u;
 }
 
 /* Move to the next chunk when the current one is nearly full, making it the
@@ -209,6 +211,7 @@ static X86pJitStatus ensure_chunk(X86pJitStorage *storage, char *reason, unsigne
   storage->retired_bytes += storage->used;
   storage->current++;
   storage->used = 0u;
+  storage->shared.bytes = 0u;
   return kX86pJitOk;
 }
 
@@ -240,6 +243,28 @@ int x86p_jit_storage_rewrite(X86pJitStorage *storage, const void *host, uint32_t
   return 0;
 }
 
+/* The current chunk's set of shared code for this mapping and chain, made when
+   it has none; NULL from a backend whose blocks stand alone. */
+static const X86pJitShared *shared_for(X86pJitStorage *storage, const X86pMem *mem, X86pJitChain *chain) {
+  JcCodeRegion *code = &storage->chunks[storage->current];
+  X86pJitShared *shared = &storage->shared;
+  size_t bytes;
+  if (shared->bytes && shared->mem_host == mem->host && shared->chain == chain) {
+    return shared;
+  }
+  shared->bytes = 0u;
+  if (jc_code_begin_write(code) != kJcCodeOk) {
+    return NULL;
+  }
+  bytes = x86p_jit_emit_shared(mem, chain, code->write + storage->used, code->size - storage->used, shared);
+  if (jc_code_publish_range(code, storage->used, bytes) != kJcCodeOk || !bytes) {
+    shared->bytes = 0u;
+    return NULL;
+  }
+  storage->used += bytes;
+  return shared;
+}
+
 X86pJitStatus x86p_jit_storage_translate(X86pJitStorage *storage,
                                          const X86pMem *mem,
                                          uint32_t eip,
@@ -250,9 +275,16 @@ X86pJitStatus x86p_jit_storage_translate(X86pJitStorage *storage,
   X86pJitStatus status;
   JcCodeStatus published;
   JcCodeRegion *code;
+  X86pJitTranslateEnv shared_env = {0};
   status = ensure_chunk(storage, reason, reason_len);
   if (status != kX86pJitOk) {
     return status;
+  }
+  if (env) {
+    shared_env = *env;
+  }
+  if (!mem->sparse) {
+    shared_env.shared = shared_for(storage, mem, shared_env.chain);
   }
   code = &storage->chunks[storage->current];
   if (jc_code_begin_write(code) != kJcCodeOk) {
@@ -262,7 +294,7 @@ X86pJitStatus x86p_jit_storage_translate(X86pJitStorage *storage,
     return kX86pJitOutOfSpace;
   }
   status = x86p_jit_translate_bounded(
-      mem, eip, code->write + storage->used, code->size - storage->used, env, block, reason, reason_len);
+      mem, eip, code->write + storage->used, code->size - storage->used, &shared_env, block, reason, reason_len);
   /* Close the write window on failure too: no partially translated block may
    * leave executable storage writable. */
   published = jc_code_publish_range(code, storage->used, status == kX86pJitOk ? block->host_bytes : 0u);

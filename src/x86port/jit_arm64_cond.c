@@ -234,6 +234,37 @@ static int cond_after_cmp_result(uint8_t cond, X86pA64Cond *out) {
   }
 }
 
+/*
+ * After `fcmp a, b` for COMISS and its relatives, whose EFLAGS word has CF for
+ * less, ZF for equal and all of CF, ZF and PF for unordered. FCMP says N, ZC, C
+ * for greater and CV, so N != V is less or unordered. ZF alone, equal or
+ * unordered, is no one condition.
+ */
+int x86p_a64_condition_after_fcmp(uint8_t cond, X86pA64Cond *out) {
+  switch ((X86pCond)cond) {
+  case kX86pCondB:
+    *out = kA64CondLt;
+    return 1;
+  case kX86pCondNB:
+    *out = kA64CondGe;
+    return 1;
+  case kX86pCondBE:
+    *out = kA64CondLe;
+    return 1;
+  case kX86pCondA:
+    *out = kA64CondGt;
+    return 1;
+  case kX86pCondP:
+    *out = kA64CondVs;
+    return 1;
+  case kX86pCondNP:
+    *out = kA64CondVc;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 /* The registers a condition is worked out in: not X0-X2, where the tuple's
    writer left it and a side exit may still store it from. */
 #define COND_A ADDR_TMP
@@ -383,6 +414,9 @@ int x86p_a64_emit_condition_flags(X86pA64Emit *e,
     regs = &in_memory;
   }
 
+  if (regs->compare) {
+    return x86p_a64_condition_after_fcmp(cond, out_cc);
+  }
   if (last_kind == (int)kX86pFlagsExplicit) {
     return emit_explicit_condition(e, cond, regs->a, out_cc);
   }
@@ -461,10 +495,17 @@ static void emit_condition_value(BlockCtx *c, uint8_t cond, int last_kind, int l
   emit_call(c->e, (void *)&x86p_cond);
 }
 
-void emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, int last_kind, int last_w) {
+void emit_jcc(
+    BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, int last_kind, int last_w, int flags_dead) {
   X86pA64Emit *e = c->e;
+  X86pA64SunkFlags sunk = {0};
   X86pA64Cond cc;
   int constant;
+  if (flags_dead) {
+    sunk = c->sunk;
+    c->sunk.on = 0;
+  }
+  emit_sunk_flags(c);
   c->conds++;
   /*
    * A branch selects between two exits, so the inline form reads the host
@@ -482,6 +523,8 @@ void emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, 
     }
     return;
   }
+  c->sunk = sunk; /* x86p_cond reads the tuple in memory */
+  emit_sunk_flags(c);
   c->cond_helper_calls++;
   if (last_kind < 0) {
     c->cond_unknown_kind++;
@@ -498,7 +541,8 @@ void emit_jcc(BlockCtx *c, uint8_t cond, uint32_t target, uint32_t fallthrough, 
  * bound in the tail. Only there may a sunk tuple still be needed, and only an
  * inline condition leaves the tuple's registers for it.
  */
-int emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w, int flags_dead) {
+int emit_jcc_side(
+    BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int last_w, int flags_dead, int exit_flags_dead) {
   X86pA64Emit *e = c->e;
   SideExit *side = &c->side_exits[c->nside_exits];
   X86pA64SunkFlags sunk = {0};
@@ -531,6 +575,7 @@ int emit_jcc_side(BlockCtx *c, uint8_t cond, uint32_t target, int last_kind, int
     side->at = x86p_a64_emit_cbnz_w(e, kA64X0);
   }
   side->flags = sunk;
+  side->flags.on = sunk.on && !exit_flags_dead;
   side->vectors = e->vectors.dirty;
   c->nside_exits++;
   c->tail_reserve += SIDE_EXIT_BYTES;

@@ -411,6 +411,11 @@ int x86p_jit_engine_set_host_state(X86pJitEngine *e, uint32_t state, char *reaso
 int x86p_jit_engine_set_parallel(X86pJitEngine *e, int parallel, char *reason, unsigned reason_len);
 int x86p_jit_engine_fix_misaligned(X86pJitEngine *e, const void *host_address);
 
+/* Blocks translated from here on leave out flags nothing reads
+   (X86pJitFlagFlow). Of the backends the ARM64 one uses it. Set before the first
+   translation; refused, with 0 and a reason, after it. */
+int x86p_jit_engine_set_flag_flow(X86pJitEngine *e, const X86pJitFlagFlow *flow, char *reason, unsigned reason_len);
+
 /*
  * A predicate consulted DURING translation: it must return non-zero for any
  * guest address the consumer's intercept handler would take over, so a block is

@@ -372,13 +372,32 @@ int decode_at(const X86pMem *mem, uint32_t pc, X86pInsn *insn, uint32_t *avail) 
   return i != 0u && x86p_decode(bytes, i, insn);
 }
 
-/* Whether the instruction at `pc` is a Jcc that may leave through a side exit,
-   so that an ALU form before it may leave its flags in registers. A guess: what
-   the translator makes of the Jcc settles where they are stored. */
-static int side_exit_follows(const BlockCtx *c, uint32_t pc) {
-  X86pInsn insn;
+/* Whether the instruction at `pc` is a Jcc, so that a flag writer before it may
+   leave its flags in registers: what becomes of the Jcc settles whether and
+   where they are stored. */
+static int jcc_follows(const BlockCtx *c, uint32_t pc, X86pInsn *jcc) {
   uint32_t avail;
-  return c->unobserved && decode_at(c->mem, pc, &insn, &avail) && is_side_exit(c, &insn, SIDE_EXIT_BYTES);
+  return c->unobserved && decode_at(c->mem, pc, jcc, &avail) && jcc->op == (uint8_t)kX86pInsnJcc;
+}
+
+/* Whether the flags left at the block's end are overwritten unread from `pc` on. */
+static int flags_dead_after_block(const X86pJitFlagScan *scan, uint32_t pc) {
+  return scan->flow && x86p_jit_flag_write_is_dead(scan, pc);
+}
+
+/* For the INC or DEC the translator is at: BlockCtx.carry_unread. The four
+   conditions are the ones read off its result inline. */
+static int leaves_carry_unread(const X86pJitFlagScan *scan, const X86pInsn *jcc, uint32_t pc) {
+  const uint32_t next = pc + jcc->length;
+  switch (jcc->cond) {
+  case kX86pCondZ:
+  case kX86pCondNZ:
+  case kX86pCondS:
+  case kX86pCondNS:
+    return flags_dead_after_block(scan, next) && flags_dead_after_block(scan, next + jcc->operand[0].imm);
+  default:
+    return 0;
+  }
 }
 
 /* Whether the instruction can end the block, or leave it from its middle: a
@@ -455,6 +474,10 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     return kX86pJitOutOfSpace;
   }
 
+  const X86pJitShared *const shared = env ? env->shared : NULL;
+  if (!shared) {
+    code_cap = code_cap > X86P_JIT_SHARED_BYTES ? code_cap - X86P_JIT_SHARED_BYTES : 0u;
+  }
   x86p_a64_emit_init(&e, code, code_cap);
   memset(&ctx, 0, sizeof ctx);
   ctx.e = &e;
@@ -475,11 +498,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     ctx.leaf_sites = env->leaf_sites;
   }
   ctx.unobserved = mem->lo == 0u && mem->size == UINT32_MAX && mem->guard_above >= 16u;
-  emit_prologue(&e, ctx.plan.host, !ctx.unobserved);
-  if (e.len > X86P_JIT_PROLOGUE_BYTES) {
-    say(reason, reason_len, "internal: the prologue emitted %zu bytes, past %u", e.len, X86P_JIT_PROLOGUE_BYTES);
-    return kX86pJitOutOfSpace;
-  }
+  ctx.shared = shared;
+  e.routines = shared;
+  emit_block_head(&ctx, !ctx.unobserved);
   ctx.eip = eip;
   e.vectors.x86_math = block_wants_x86_math(&ctx);
   x86p_a64_emit_x86_math_on(&e);
@@ -554,8 +575,8 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
     }
 
     const int side_exit = is_side_exit(&ctx, &insn, code_cap - reserved);
-    if (!side_exit) {
-      emit_sunk_flags(&ctx);
+    if (insn.op != (uint8_t)kX86pInsnJcc) {
+      emit_sunk_flags(&ctx); /* a Jcc decides for itself */
     }
     if (may_leave_block(&insn) && !side_exit) {
       x86p_a64_emit_vectors_flush(&e);
@@ -589,7 +610,8 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
                                            18u * X86P_A64_X87_EXIT_BYTES,
                                        code_cap,
                                        can_emit,
-                                       ctx.unobserved};
+                                       ctx.unobserved,
+                                       ctx.unobserved && ctx.chain && env->flag_flow.readable ? &env->flag_flow : NULL};
 
     if (insn.op == (uint8_t)kX86pInsnCall || insn.op == (uint8_t)kX86pInsnRet || is_indirect_branch(&insn)) {
       uint32_t next = pc + insn.length;
@@ -614,7 +636,8 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       uint32_t target = next + insn.operand[0].imm;
       if (side_exit) {
         const int dead = ctx.sunk.on && x86p_jit_flag_write_is_dead(&flag_scan, next);
-        if (emit_jcc_side(&ctx, insn.cond, target, last_kind, last_w, dead)) {
+        const int exit_dead = dead && flags_dead_after_block(&flag_scan, target);
+        if (emit_jcc_side(&ctx, insn.cond, target, last_kind, last_w, dead, exit_dead)) {
           /* X86pCpu still holds the tuple from before the one that was sunk. */
           last_kind = stored_kind;
           last_w = stored_w;
@@ -628,7 +651,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       }
       if (loops) {
         if (insn.op == (uint8_t)kX86pInsnJcc) {
-          (void)emit_jcc_side(&ctx, insn.cond ^ 1u, next, last_kind, last_w, 0);
+          const int dead = ctx.sunk.on && flags_dead_after_block(&flag_scan, target);
+          const int exit_dead = dead && flags_dead_after_block(&flag_scan, next);
+          (void)emit_jcc_side(&ctx, insn.cond ^ 1u, next, last_kind, last_w, dead, exit_dead);
         }
         emit_loop_back(&ctx);
         out->loops = 1u;
@@ -637,7 +662,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       } else if (insn.op != kX86pInsnJcc) {
         emit_loop(&ctx, &insn, target, next);
       } else {
-        emit_jcc(&ctx, insn.cond, target, next, last_kind, last_w);
+        const int dead =
+            ctx.sunk.on && flags_dead_after_block(&flag_scan, target) && flags_dead_after_block(&flag_scan, next);
+        emit_jcc(&ctx, insn.cond, target, next, last_kind, last_w, dead);
       }
       pc = next;
       count++;
@@ -645,8 +672,14 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       break;
     }
 
-    if (insn.op == (uint8_t)kX86pInsnAlu || insn.op == (uint8_t)kX86pInsnAluUnary) {
-      ctx.sink_flags = side_exit_follows(&ctx, pc + insn.length);
+    ctx.carry_unread = 0;
+    if (insn.op == (uint8_t)kX86pInsnAlu || insn.op == (uint8_t)kX86pInsnAluUnary ||
+        (insn.op == (uint8_t)kX86pInsnSimd && x86p_simd_writes_flags((X86pSimdOp)insn.simd))) {
+      X86pInsn jcc;
+      ctx.sink_flags = jcc_follows(&ctx, pc + insn.length, &jcc);
+      ctx.sink_cond = ctx.sink_flags ? jcc.cond : 0u;
+      ctx.carry_unread = ctx.sink_flags && insn.op == (uint8_t)kX86pInsnAluUnary &&
+                         leaves_carry_unread(&flag_scan, &jcc, pc + insn.length);
       stored_kind = last_kind;
       stored_w = last_w;
     }
@@ -921,9 +954,10 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
   emit_sse_tail(&ctx);
   emit_x87_routines(&ctx);
   emit_x87_cache_tail(&ctx);
-  emit_return_tail(&ctx);
+  const size_t tail_end = e.len;
+  emit_shared_ways(&ctx);
   if (!within_bound(
-          e.len - tail_start, EPILOGUE_BYTES + ctx.tail_reserve, "the tail of the block", eip, reason, reason_len)) {
+          tail_end - tail_start, EPILOGUE_BYTES + ctx.tail_reserve, "the tail of the block", eip, reason, reason_len)) {
     return kX86pJitOutOfSpace;
   }
 

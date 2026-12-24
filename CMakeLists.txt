@@ -103,6 +103,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     src/x86port/jit_arm64_calls.c
     src/x86port/jit_arm64_move.c
     src/x86port/jit_arm64_branch.c
+    src/x86port/jit_arm64_shared.c
     src/x86port/jit_arm64_sse.c
     src/x86port/jit_arm64_x87_register.c
     src/x86port/jit_arm64_x87.c
@@ -657,6 +658,16 @@ if(NOT EMSCRIPTEN)
   x86p_strict_target(test_jit_parallel)
   add_test(NAME test_jit_parallel COMMAND test_jit_parallel)
   set_tests_properties(test_jit_parallel PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test_jit_flag_flow tests/test_jit_flag_flow.c)
+  target_link_libraries(test_jit_flag_flow PRIVATE x86port_runtime x86port_test_oracle)
+  x86p_strict_target(test_jit_flag_flow)
+  add_test(NAME test_jit_flag_flow COMMAND test_jit_flag_flow)
+  set_tests_properties(test_jit_flag_flow PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test_jit_base_reuse tests/test_jit_base_reuse.c)
+  target_link_libraries(test_jit_base_reuse PRIVATE x86port_runtime x86port_test_oracle)
+  x86p_strict_target(test_jit_base_reuse)
+  add_test(NAME test_jit_base_reuse COMMAND test_jit_base_reuse)
+  set_tests_properties(test_jit_base_reuse PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test_jit_control tests/test_jit_control.c)
   target_link_libraries(test_jit_control PRIVATE x86port_runtime x86port_test_oracle)
   x86p_strict_target(test_jit_control)

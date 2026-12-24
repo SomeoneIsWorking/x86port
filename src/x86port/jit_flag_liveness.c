@@ -66,7 +66,7 @@ static int touches_memory(const X86pInsn *insn) {
 
 int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
   int step;
-  const int steps = scan->memory_unobserved ? 16 : 8;
+  const int steps = scan->flow ? 64 : scan->memory_unobserved ? 16 : 8;
   for (step = 0; step < steps; step++) {
     uint8_t bytes[X86P_MAX_INSN_LEN];
     uint32_t avail = 0;
@@ -74,14 +74,17 @@ int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
     X86pInsn insn;
 
     /* Would the emit loop still be running when it reached this instruction? */
-    if (scan->count + 1u + (uint32_t)step >= scan->max_insns) {
+    if (!scan->flow && scan->count + 1u + (uint32_t)step >= scan->max_insns) {
       return 0;
     }
-    if (scan->code_len + (size_t)(step + 2) * X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_EPILOGUE_BYTES >
-        scan->code_cap) {
+    if (!scan->flow && scan->code_len + (size_t)(step + 2) * X86P_JIT_WORST_CASE_INSN_BYTES + X86P_JIT_EPILOGUE_BYTES >
+                           scan->code_cap) {
       return 0;
     }
 
+    if (scan->flow && !scan->flow->readable(pc, X86P_MAX_INSN_LEN, scan->flow->user)) {
+      return 0;
+    }
     for (i = 0; i < (uint32_t)X86P_MAX_INSN_LEN; i++) {
       uint32_t byte;
       if (!x86p_mem_read(scan->mem, pc + i, 1, &byte)) {
@@ -104,6 +107,11 @@ int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc) {
       return 0;
     }
 
+    if (scan->flow && (insn.op == (uint8_t)kX86pInsnJmp || insn.op == (uint8_t)kX86pInsnCall) &&
+        insn.operand[0].kind == kX86pOperandImm) {
+      pc += insn.length + insn.operand[0].imm;
+      continue;
+    }
     if (scan->memory_unobserved && moves_only(&insn)) {
       pc += insn.length;
       continue;

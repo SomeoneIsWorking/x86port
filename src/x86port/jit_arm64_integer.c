@@ -73,29 +73,9 @@ static void store_flags(X86pA64Emit *e, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r
   x86p_a64_emit_store16_imm(e, CPU_REG, FLAG_KIND, (uint16_t)((unsigned)kind | ((unsigned)w << 8)));
 }
 
-void emit_sunk_flags(BlockCtx *c) {
-  const X86pA64SunkFlags *f = &c->sunk;
-  if (f->on) {
-    store_flags(c->e, f->a, f->b, f->r, f->kind, f->w);
-    c->sunk.on = 0;
-  }
-}
-
-void emit_record_flags(BlockCtx *c, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, int kind, int w) {
-  if (c->sink_flags) {
-    c->sunk = (X86pA64SunkFlags){1, a, b, r, kind, w};
-  } else {
-    store_flags(c->e, a, b, r, kind, w);
-  }
-  c->flag_regs_out.a = (int)a;
-  c->flag_regs_out.b = (int)b;
-  c->flag_regs_out.r = (int)r;
-}
-
-/* NZCV holds FCMP a, b: the EFLAGS word x86p_sse_compare_flags and
-   x86p_x87_compare_flags record. The moves leave NZCV alone. */
-void emit_record_compare(BlockCtx *c) {
-  X86pA64Emit *e = c->e;
+/* NZCV holds FCMP a, b, and keeps it: X0 = the EFLAGS word x86p_sse_compare_flags and
+   x86p_x87_compare_flags record, X1 = 0, and the carry stored. */
+static void emit_compare_word(X86pA64Emit *e) {
   x86p_a64_emit_mov_w_imm32(e, kA64X0, X86P_EFLAGS_FIXED);
   x86p_a64_emit_mov_w_imm32(e, kA64X1, X86P_EFLAGS_FIXED | X86P_CF);
   x86p_a64_emit_csel_w(e, kA64CondMi, kA64X0, kA64X1, kA64X0);
@@ -107,7 +87,41 @@ void emit_record_compare(BlockCtx *c) {
   x86p_a64_emit_alu_w_imm(e, kA64And, kA64X2, X86P_CF);
   x86p_a64_emit_store8_reg(e, CPU_REG, FLAG_CARRY_IN, kA64X2);
   x86p_a64_emit_mov_w_imm32(e, kA64X1, 0u);
+}
+
+void emit_sunk_flags(BlockCtx *c) {
+  const X86pA64SunkFlags *f = &c->sunk;
+  if (f->on) {
+    if (f->compare) {
+      emit_compare_word(c->e);
+      store_flags(c->e, kA64X0, kA64X1, kA64X1, (int)kX86pFlagsExplicit, 4);
+    } else {
+      store_flags(c->e, f->a, f->b, f->r, f->kind, f->w);
+    }
+    c->sunk.on = 0;
+  }
+}
+
+void emit_record_flags(BlockCtx *c, X86pA64Reg a, X86pA64Reg b, X86pA64Reg r, int kind, int w) {
+  if (c->sink_flags) {
+    c->sunk = (X86pA64SunkFlags){.on = 1, .a = a, .b = b, .r = r, .kind = kind, .w = w};
+  } else {
+    store_flags(c->e, a, b, r, kind, w);
+  }
+  c->flag_regs_out.a = (int)a;
+  c->flag_regs_out.b = (int)b;
+  c->flag_regs_out.r = (int)r;
+}
+
+void emit_record_compare(BlockCtx *c) {
+  emit_compare_word(c->e);
   emit_record_flags(c, kA64X0, kA64X1, kA64X1, (int)kX86pFlagsExplicit, 4);
+}
+
+void emit_sink_compare(BlockCtx *c) {
+  c->sunk = (X86pA64SunkFlags){.on = 1, .compare = 1};
+  c->flag_regs_out = x86p_a64_flags_in_memory();
+  c->flag_regs_out.compare = 1;
 }
 
 /*
@@ -505,7 +519,7 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
 
   /* NEG records the Sub kind, which never reads carry_in again
      (x86p_flags_carry_in_is_live); only INC and DEC preserve CF through it. */
-  const int carry_live = insn->alu != (uint8_t)kX86pAluNeg;
+  const int carry_live = insn->alu != (uint8_t)kX86pAluNeg && !c->carry_unread;
   if (!flags_dead && carry_live) {
     c->flag_helper_calls += (unsigned)emit_compute_carry_in(c->e, last_kind);
   }

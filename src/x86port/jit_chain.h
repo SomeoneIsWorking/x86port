@@ -57,6 +57,10 @@ typedef struct X86pJitChainSlot {
   uint64_t guest; /* the EIP this exit last left for, or X86P_JIT_CHAIN_UNLINKED */
   void *host;     /* that block's chain entry: its exec address past the prologue; `miss` while unlinked */
   void *miss;     /* the exit's own path back to the dispatcher, or NULL */
+  /* What that path has to say, from a backend whose exits look it up here
+     instead of carrying it as code. */
+  uint32_t target; /* the one address the exit leaves for */
+  uint32_t owner;  /* its block's address */
 } X86pJitChainSlot;
 
 /* What one call into translated code may do, and what it did. The dispatcher
@@ -129,6 +133,7 @@ int x86p_jit_chain_refuse(X86pJitChain *chain, uint32_t guest);
    the block has its exec address, x86p_jit_chain_place resolves that for every
    slot claimed since `claimed`. */
 void x86p_jit_chain_set_miss(X86pJitChain *chain, int64_t slot, size_t offset);
+void x86p_jit_chain_describe(X86pJitChain *chain, int64_t slot, uint32_t target, uint32_t owner);
 void x86p_jit_chain_place(X86pJitChain *chain, size_t claimed, void *exec);
 const X86pJitChainSlot *x86p_jit_chain_slot(const X86pJitChain *chain, int64_t slot);
 

@@ -53,6 +53,13 @@
  * immediate, and the SIMD forms that neither read nor write EFLAGS -- and an
  * ALU killer may have a memory operand. Anything that delivers a fault of its
  * own (DIV, a string form, x87) still stops it.
+ *
+ * ACROSS BLOCKS (`flow`, only with `memory_unobserved`). A block that hands
+ * over to the next in the chain shows its state to nobody, so the end of a block
+ * is no reason to store either: the scan goes on past it, and through a relative
+ * JMP or CALL to its target (X86pJitFlagFlow, jit_x64.h). What the dispatcher
+ * may see at a budget's end is then a stale tuple that the next block overwrites
+ * unread.
  */
 typedef int (*X86pJitCanEmitFn)(const X86pInsn *insn);
 
@@ -68,6 +75,7 @@ typedef struct X86pJitFlagScan {
   X86pJitCanEmitFn can_emit;
   /* 1 when no guest memory access in the block can fault to the guest. */
   int memory_unobserved;
+  const X86pJitFlagFlow *flow; /* NULL ends the scan with the block */
 } X86pJitFlagScan;
 
 int x86p_jit_flag_write_is_dead(const X86pJitFlagScan *scan, uint32_t pc);

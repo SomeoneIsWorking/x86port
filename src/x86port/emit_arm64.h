@@ -53,9 +53,10 @@ typedef enum X86pA64Reg {
   kA64X13 = 13,
   kA64X14 = 14,
   kA64X15 = 15,
-  /* X16/X17 are the platform's IP0/IP1 veneer registers -- avoided as general
-     scratch so an emitted BLR is never mistaken for a linker stub by a tool
-     walking the code. */
+  /* X16/X17, the platform's IP0/IP1, hold bases (X86pA64Bases): emitted code
+     calls through no veneer, and a callee may change them. */
+  kA64X16 = 16,
+  kA64X17 = 17,
   kA64X18 = 18, /* platform-reserved on Darwin; avoided, listed for completeness */
   kA64X19 = 19, /* callee-saved: this backend's CPU_REG */
   kA64X20 = 20,
@@ -144,6 +145,17 @@ typedef struct X86pA64Vectors {
 } X86pA64Vectors;
 #define X86P_A64_FIRST_VECTOR 16u
 
+/*
+ * BASES. X16 and X17 each hold a host address formed from one window register:
+ * the next access through that register uses it as it is. One is dropped where
+ * its register is written, and both where a call or a join may have changed
+ * them.
+ */
+typedef struct X86pA64Bases {
+  int8_t word[2]; /* the window word it is formed from, or -1 */
+  uint8_t oldest;
+} X86pA64Bases;
+
 /* The output buffer. Same shape and discipline as X86pEmit in emit_x64.h. */
 typedef struct X86pA64Emit {
   uint8_t *buf;
@@ -157,11 +169,14 @@ typedef struct X86pA64Emit {
      nothing has been emitted since and no branch lands there. `fwd_at` is
      `len` just after that store, or SIZE_MAX when there is none. */
   size_t fwd_at;
+  /* The shared code a block calls into, or NULL (jit_arm64_shared.c). */
+  const struct X86pJitShared *routines;
   int32_t fwd_disp;
   X86pA64Reg fwd_base;
   X86pA64Reg fwd_src;
   X86pA64Window window;
   X86pA64Vectors vectors;
+  X86pA64Bases bases;
 } X86pA64Emit;
 
 void x86p_a64_emit_init(X86pA64Emit *e, void *buf, size_t cap);
@@ -172,6 +187,11 @@ void x86p_a64_emit_window_store(X86pA64Emit *e);
 void x86p_a64_emit_window_load(X86pA64Emit *e);
 /* An instruction wrote host[word] itself: its store, when writes go through. */
 void x86p_a64_emit_window_wrote(X86pA64Emit *e, unsigned word);
+/* The register that holds the base formed from host[word], with `*held` 1, or
+   the one to form it in now. */
+X86pA64Reg x86p_a64_emit_base(X86pA64Emit *e, unsigned word, int *held);
+void x86p_a64_emit_forget_bases(X86pA64Emit *e);
+int x86p_a64_emit_bases_held(const X86pA64Emit *e);
 /* Whether an access of `size` bytes at [base + disp] touches the window. */
 int x86p_a64_emit_in_window(const X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint32_t size);
 
@@ -285,9 +305,10 @@ void x86p_a64_emit_shl_w_w_imm(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg src, u
 void x86p_a64_emit_sar_w_imm(X86pA64Emit *e, X86pA64Reg dst, uint8_t count);
 /* lsr w(dst), w(dst), #count */
 void x86p_a64_emit_lsr_w_imm(X86pA64Emit *e, X86pA64Reg dst, uint8_t count);
-/* add x(dst), x(base), w(offset), uxtw -- a 64-bit base plus a 32-bit
-   offset zero-extended: a guest offset into a host mapping, in one step. */
-void x86p_a64_emit_add_x_w_uxtw(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset);
+/* add x(dst), x(base), x(offset): a guest offset into a host mapping. Every
+   write of a W register clears the upper half, so an offset worked out in one is
+   already 64 bits wide; the UXTW form costs a second cycle on Cortex-A7xx. */
+void x86p_a64_emit_add_x_x_x(X86pA64Emit *e, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset);
 /* lsl/lsr/asr w(dst), w(src), w(count) -- LSLV/LSRV/ASRV: the count is taken
    modulo 32 by the hardware. */
 typedef enum X86pA64Shift { kA64Lsl = 0, kA64Lsr = 1, kA64Asr = 2 } X86pA64Shift;
@@ -405,6 +426,8 @@ typedef struct X86pA64EmitSite {
    to (x86p_a64_emit_bind_to). Every position a branch lands on must come
    from here or from x86p_a64_emit_bind, because both end store-to-load
    forwarding there: a path arriving by branch has not run the store. */
+/* The same for a path that comes back having kept what the emitter tracks. */
+size_t x86p_a64_emit_resume(X86pA64Emit *e);
 size_t x86p_a64_emit_label(X86pA64Emit *e);
 
 /* b.cc <unbound> */
@@ -428,6 +451,11 @@ void x86p_a64_emit_bind(X86pA64Emit *e, X86pA64EmitSite site);
 /* Bind `site` to the code at offset `target` (<= the current length), which
    may lie before it: a backward branch. */
 void x86p_a64_emit_bind_to(X86pA64Emit *e, X86pA64EmitSite site, size_t target);
+/* A B or BL to `target`, code outside the buffer: the two keep their distance
+   wherever they run. */
+void x86p_a64_emit_bind_far(X86pA64Emit *e, X86pA64EmitSite site, const uint8_t *target);
+/* dst = this instruction's address + disp, within a megabyte. */
+void x86p_a64_emit_adr(X86pA64Emit *e, X86pA64Reg dst, int32_t disp);
 int x86p_a64_emit_sites_bound(const X86pA64Emit *e);
 
 /* ---- structure -------------------------------------------------------------- */

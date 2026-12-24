@@ -54,26 +54,26 @@ static void x87_call(X86pA64Emit *e, const void *fn) {
    X87_BITS_REG, where both an inline fast path and the helper arguments read
    them. */
 static void x87_load_bits(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w) {
-  emit_mem_prepare_w(c, o, insn_eip, w);
+  const X86pA64HostAt at = emit_host_operand(c, o, insn_eip, w);
   if (w == 2) {
-    x86p_a64_emit_load16_zx(c->e, X87_BITS_REG, HOSTPTR_REG, 0);
+    x86p_a64_emit_load16_zx(c->e, X87_BITS_REG, at.base, at.disp);
   } else if (w == 4) {
-    x86p_a64_emit_load32(c->e, X87_BITS_REG, HOSTPTR_REG, 0);
+    x86p_a64_emit_load32(c->e, X87_BITS_REG, at.base, at.disp);
   } else {
-    x86p_a64_emit_load64(c->e, X87_BITS_REG, HOSTPTR_REG, 0);
+    x86p_a64_emit_load64(c->e, X87_BITS_REG, at.base, at.disp);
   }
 }
 
 /* Bounds-check a guest float destination and store the raw bits already
    sitting in `src`. */
 static void x87_store_bits(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w, X86pA64Reg src) {
-  emit_mem_prepare_w(c, o, insn_eip, w);
+  const X86pA64HostAt at = emit_host_operand(c, o, insn_eip, w);
   if (w == 2) {
-    x86p_a64_emit_store16_reg(c->e, HOSTPTR_REG, 0, src);
+    x86p_a64_emit_store16_reg(c->e, at.base, at.disp, src);
   } else if (w == 4) {
-    x86p_a64_emit_store32(c->e, HOSTPTR_REG, 0, src);
+    x86p_a64_emit_store32(c->e, at.base, at.disp, src);
   } else {
-    x86p_a64_emit_store64(c->e, HOSTPTR_REG, 0, src);
+    x86p_a64_emit_store64(c->e, at.base, at.disp, src);
   }
 }
 

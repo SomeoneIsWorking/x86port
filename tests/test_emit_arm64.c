@@ -241,15 +241,15 @@ static void test_load16_store16_zero_extend(void) {
   check_ldst_unsigned(w, 1u, 0u, kA64X4, kA64X10, 2u);
 }
 
-/* materialize_address fallback: a displacement too large/negative for the
-   scaled unsigned-offset form. Must decode as SUB/ADD (immediate) into the
+/* materialize_address fallback: a displacement neither the scaled unsigned-offset
+   form nor the unscaled signed one holds. Must decode as SUB/ADD (immediate) into the
    encoder's internal scratch register, followed by a zero-offset load. */
 static void test_load32_negative_displacement_uses_materialize_fallback(void) {
   uint8_t buf[32];
   X86pA64Emit e;
   uint32_t addr_w, ld_w;
   x86p_a64_emit_init(&e, buf, sizeof buf);
-  x86p_a64_emit_load32(&e, kA64X0, kA64X1, -5);
+  x86p_a64_emit_load32(&e, kA64X0, kA64X1, -300);
   CHECK(x86p_a64_emit_ok(&e));
   CHECK(e.len == 8u); /* one address instruction, one load */
   memcpy(&addr_w, buf, 4);
@@ -258,7 +258,7 @@ static void test_load32_negative_displacement_uses_materialize_fallback(void) {
   CHECK(fbits(addr_w, 28, 24) == 0x11u); /* ADD/SUB immediate family */
   CHECK(fbits(addr_w, 30, 30) == 1u);    /* op=1: SUB */
   CHECK(fbits(addr_w, 9, 5) == (uint32_t)kA64X1);
-  CHECK((int32_t)fbits(addr_w, 21, 10) == 5);
+  CHECK((int32_t)fbits(addr_w, 21, 10) == 300);
   check_ldst_unsigned(ld_w, 2u, 1u, kA64X0, (X86pA64Reg)fbits(addr_w, 4, 0), 4u);
   CHECK(fbits(ld_w, 21, 10) == 0u); /* zero-offset from the materialised base */
 }
@@ -840,8 +840,8 @@ static void emit_lsrv(X86pA64Emit *e) {
 static void emit_asrv(X86pA64Emit *e) {
   x86p_a64_emit_shift_w_w(e, kA64Asr, kA64X2, kA64X3, kA64X4);
 }
-static void emit_add_uxtw(X86pA64Emit *e) {
-  x86p_a64_emit_add_x_w_uxtw(e, kA64X11, kA64X22, kA64X10);
+static void emit_add_x(X86pA64Emit *e) {
+  x86p_a64_emit_add_x_x_x(e, kA64X11, kA64X22, kA64X10);
 }
 static void emit_tst_bit0(X86pA64Emit *e) {
   x86p_a64_emit_tst_w_bit0(e, kA64X0);
@@ -897,7 +897,7 @@ static const AssembledForm kForms[] = {
     {"eor w0, w0, w0, lsr #4", emit_eor_lsr4, 0x4A401000u},
     {"eor w1, w2, w3, lsr #1", emit_eor_lsr1, 0x4A430441u},
     {"tst w0, #0x1", emit_tst_bit0, 0x7200001Fu},
-    {"add x11, x22, w10, uxtw", emit_add_uxtw, 0x8B2A42CBu},
+    {"add x11, x22, x10", emit_add_x, 0x8B0A02CBu},
     {"lsl w0, w0, w1", emit_lslv, 0x1AC12000u},
     {"lsr w0, w0, w1", emit_lsrv, 0x1AC12400u},
     {"asr w2, w3, w4", emit_asrv, 0x1AC42862u},
@@ -1009,6 +1009,28 @@ static void test_new_branch_forms_bind(void) {
   }
 }
 
+/* A branch to code outside the buffer, and an address formed from here. */
+static void test_a_branch_reaches_code_outside_the_buffer(void) {
+  X86pA64Emit e;
+  X86pA64EmitSite site;
+  uint32_t w[3];
+  x86p_a64_emit_init(&e, g_far + 64, 64);
+  x86p_a64_emit_adr(&e, kA64X1, 8);
+  site = x86p_a64_emit_b(&e);
+  x86p_a64_emit_adr(&e, kA64X3, -5);
+  CHECK(!x86p_a64_emit_sites_bound(&e));
+  x86p_a64_emit_bind_far(&e, site, g_far + 60);
+  CHECK(x86p_a64_emit_ok(&e) && x86p_a64_emit_sites_bound(&e));
+  memcpy(w, g_far + 64, sizeof w);
+  CHECK(w[0] == 0x10000041u); /* adr x1, #8 */
+  CHECK(w[1] == 0x17FFFFFEu); /* b #-8 */
+  CHECK(w[2] == 0x70FFFFC3u); /* adr x3, #-5 */
+  /* A condition does not reach it. */
+  site = x86p_a64_emit_bcc(&e, kA64CondEq);
+  x86p_a64_emit_bind_far(&e, site, g_far);
+  CHECK(!x86p_a64_emit_ok(&e));
+}
+
 static void test_overflow_is_sticky_and_never_writes_past_the_end(void) {
   uint8_t buf[8];
   uint8_t guard[8];
@@ -1070,6 +1092,10 @@ static void test_register_window_forms_match_the_assembler(void) {
     (void)(call);                                                                                                      \
     check_words(text, &e, &want, 1u);                                                                                  \
   } while (0)
+  ONE("ldur w0, [x1, #-5]", x86p_a64_emit_load32(&e, kA64X0, kA64X1, -5), 0xB85FB020u);
+  ONE("stur w4, [x10, #-256]", x86p_a64_emit_store32(&e, kA64X10, -256, kA64X4), 0xB8100144u);
+  ONE("ldur x0, [x1, #255]", x86p_a64_emit_load64(&e, kA64X0, kA64X1, 255), 0xF84FF020u);
+  ONE("sturh w4, [x10, #-2]", x86p_a64_emit_store16_reg(&e, kA64X10, -2, kA64X4), 0x781FE144u);
   ONE("ldrb w0, [x22, w10, uxtw]", x86p_a64_emit_load_at(&e, 1, kA64X0, kA64X22, kA64X10), 0x386A4AC0u);
   ONE("strb w23, [x22, w21, uxtw]", x86p_a64_emit_store_at(&e, 1, kA64X22, kA64X21, kA64X23), 0x38354AD7u);
   ONE("ldrh w0, [x22, w10, uxtw]", x86p_a64_emit_load_at(&e, 2, kA64X0, kA64X22, kA64X10), 0x786A4AC0u);
@@ -1178,6 +1204,7 @@ int main(void) {
   RUN(test_x87_inline_forms_match_the_assembler);
   RUN(test_mov_x_imm64_fixed_is_always_four_words);
   RUN(test_new_branch_forms_bind);
+  RUN(test_a_branch_reaches_code_outside_the_buffer);
   RUN(test_register_window_forms_match_the_assembler);
   RUN(test_register_window_memory);
   RUN(test_overflow_is_sticky_and_never_writes_past_the_end);

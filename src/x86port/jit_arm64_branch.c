@@ -1,53 +1,14 @@
 /* jit_arm64_branch.c -- block entry and exits, and the control transfers that
    end a block. The AArch64 counterpart of jit_x64_branch.c: the same chained
-   exits (jit_chain.h), with X0 carrying the guest EIP, X1 the run header, W4
+   exits (jit_chain.h), with X0 carrying the guest EIP, RUN_REG the run header, W4
    the exit's pending slot and X2/X3 as scratch -- none of which an exit
    carries a value in. A transfer leaves the guest's registers where the block
    entered next expects them; a return stores them (guest_reg). */
-#include "block_cache.h"
 #include "emit_arm64_vector.h"
 #include "jit_arm64_internal.h"
 #include "jit_leaf_sites.h"
 
 #include <stddef.h>
-
-static void open_window(X86pA64Emit *e, int through) {
-  int i;
-  e->window.on = 1;
-  e->window.through = through;
-  e->window.base = CPU_REG;
-  e->window.disp = reg_off(0);
-  for (i = 0; i < 8; i++) {
-    e->window.host[i] = guest_reg(i);
-  }
-}
-
-static void open_vectors(X86pA64Emit *e, int through) {
-  e->vectors.on = 1;
-  e->vectors.through = through;
-  e->vectors.base = CPU_REG;
-  e->vectors.disp = (int32_t)offsetof(X86pCpu, xmm);
-}
-
-/* Fixed length whatever `mem_base` is: x86p_jit_chain_entry_offset measures
-   it once for every block. */
-void emit_prologue(X86pA64Emit *e, uint64_t mem_base, int through) {
-  unsigned d;
-  int i;
-  x86p_a64_emit_push_pair(e, CPU_REG, kA64Lr);
-  x86p_a64_emit_push_pair(e, MEM_BASE_REG, kA64Fp);
-  for (i = 0; i < 8; i += 2) {
-    x86p_a64_emit_push_pair(e, guest_reg(i), guest_reg(i + 1));
-  }
-  for (d = 8; d < 16; d += 2) {
-    x86p_a64_emit_push_pair_d(e, d, d + 1);
-  }
-  x86p_a64_emit_mov_x_x(e, CPU_REG, kA64X0);
-  x86p_a64_emit_mov_x_imm64_fixed(e, MEM_BASE_REG, mem_base);
-  open_window(e, through);
-  x86p_a64_emit_window_load(e);
-  open_vectors(e, through);
-}
 
 void emit_frame_return(BlockCtx *c) {
   if (c->nreturns >= sizeof c->returns / sizeof c->returns[0]) {
@@ -55,29 +16,6 @@ void emit_frame_return(BlockCtx *c) {
     return;
   }
   c->returns[c->nreturns++] = x86p_a64_emit_b(c->e);
-}
-
-void emit_return_tail(BlockCtx *c) {
-  X86pA64Emit *e = c->e;
-  unsigned d;
-  unsigned i;
-  if (!c->nreturns) {
-    return;
-  }
-  for (i = 0; i < c->nreturns; i++) {
-    x86p_a64_emit_bind(e, c->returns[i]);
-  }
-  x86p_a64_emit_x86_math_off(e);
-  x86p_a64_emit_window_store(e);
-  for (d = 16; d > 8; d -= 2) {
-    x86p_a64_emit_pop_pair_d(e, d - 2, d - 1);
-  }
-  for (i = 8; i > 0; i -= 2) {
-    x86p_a64_emit_pop_pair(e, guest_reg((int)i - 2), guest_reg((int)i - 1));
-  }
-  x86p_a64_emit_pop_pair(e, MEM_BASE_REG, kA64Fp);
-  x86p_a64_emit_pop_pair(e, CPU_REG, kA64Lr);
-  x86p_a64_emit_ret(e);
 }
 
 void emit_epilogue(BlockCtx *c, uint32_t next_eip, X86pJitExit exit) {
@@ -92,153 +30,63 @@ void emit_epilogue_from(BlockCtx *c, X86pA64Reg eip_reg, X86pJitExit exit) {
   emit_frame_return(c);
 }
 
-/* Record a branch to the block's shared return (emit_chain_leave). An
-   unbound branch would go anywhere, so a full list refuses the block. */
-static void leave_on(BlockCtx *c, X86pA64EmitSite site) {
-  if (c->nchain_leaves >= sizeof c->chain_leaves / sizeof c->chain_leaves[0]) {
-    c->e->overflow = 1;
-    return;
-  }
-  c->chain_leaves[c->nchain_leaves++] = site;
-}
-
-/* The run's stop address and its budget, which every transfer honours, for
-   the guest EIP in W0 with X1 holding the run header, clobbering only X2:
-   each failure is a branch to the block's shared return. Then records the
-   address as the run's last. The decremented budget is stored before the
-   branch reads the flags, as x64's `dec [budget]; jz` does. */
-static void emit_transfer_checks(BlockCtx *c) {
-  X86pA64Emit *e = c->e;
-  x86p_a64_emit_load32(e, kA64X2, kA64X1, (int32_t)offsetof(X86pJitChainRun, stop));
-  x86p_a64_emit_cmp_w_w(e, kA64X0, kA64X2);
-  leave_on(c, x86p_a64_emit_bcc(e, kA64CondEq));
-  x86p_a64_emit_load64(e, kA64X2, kA64X1, (int32_t)offsetof(X86pJitChainRun, budget));
-  x86p_a64_emit_subs_x_imm(e, kA64X2, 1u);
-  x86p_a64_emit_store64(e, kA64X1, (int32_t)offsetof(X86pJitChainRun, budget), kA64X2);
-  leave_on(c, x86p_a64_emit_bcc(e, kA64CondEq));
-  x86p_a64_emit_store32(e, kA64X1, (int32_t)offsetof(X86pJitChainRun, last), kA64X0);
-}
-
 /*
- * The exit to the guest EIP in W0, for an exit whose target varies, through
- * slot `slot` of the block's chain.
+ * AN EXIT is a jump through its slot (jit_chain.h) and no more: the block it
+ * reaches steps the run's budget (emit_block_head), and a slot never leads to a
+ * run's stop. The way out of one that is not linked follows it: to the shared code
+ * with the slot's index in W4, where the slot says the rest.
  *
- *   linked, and not the run's stop, and budget left -> br slot.host
- *   another address, with a front array            -> the block's probe
- *   otherwise                                      -> return, naming the slot
- *
- * The slot's address is a constant of its own (X3) rather than a displacement
- * from the run header, which a table of many blocks puts beyond a load's
- * scaled 12-bit reach. Every producer of W0 writes a W register, so X0 is the
- * zero-extended EIP the 64-bit slot compare needs.
+ * X3 = the slot's 4 KB of the table, which is past a load's reach from the run
+ * header; the slot is the returned displacement on.
  */
-static void emit_chained_exit(BlockCtx *c, int64_t slot) {
-  X86pA64Emit *e = c->e;
-  const uintptr_t run = x86p_jit_chain_base(c->chain);
-  X86pA64EmitSite miss;
+static int32_t emit_slot(BlockCtx *c, int64_t slot) {
+  const int32_t disp = x86p_jit_chain_slot_disp(c->chain, slot);
+  x86p_a64_emit_lea64(c->e, kA64X3, RUN_REG, disp & ~0xFFF);
+  return disp & 0xFFF;
+}
 
-  x86p_a64_emit_mov_x_imm64(e, kA64X1, (uint64_t)run);
-  x86p_a64_emit_lea64(e, kA64X3, kA64X1, x86p_jit_chain_slot_disp(c->chain, slot));
-  x86p_a64_emit_mov_w_imm32(e, kA64X4, (uint32_t)slot + 1u);
-  x86p_a64_emit_load64(e, kA64X2, kA64X3, (int32_t)offsetof(X86pJitChainSlot, guest));
-  x86p_a64_emit_cmp_x_x(e, kA64X0, kA64X2);
-  miss = x86p_a64_emit_bcc(e, kA64CondNe);
-  emit_transfer_checks(c);
-  x86p_a64_emit_load64(e, kA64X2, kA64X3, (int32_t)offsetof(X86pJitChainSlot, host));
-  x86p_a64_emit_br(e, kA64X2);
-  if (!x86p_jit_chain_front(c->chain)) {
-    leave_on(c, miss);
-    return;
-  }
-  if (c->nchain_probes >= sizeof c->chain_probes / sizeof c->chain_probes[0]) {
+static void way_out(BlockCtx *c, int64_t slot, X86pA64Way way) {
+  X86pA64Emit *e = c->e;
+  if (c->nways >= sizeof c->ways / sizeof c->ways[0]) {
     e->overflow = 1; /* an unbound branch would go anywhere; refuse the block */
     return;
   }
-  c->chain_probes[c->nchain_probes++] = miss;
+  x86p_a64_emit_x86_math_off(e);
+  x86p_a64_emit_mov_w_imm32(e, kA64X4, (uint32_t)slot);
+  c->ways[c->nways].way = way;
+  c->ways[c->nways++].at = x86p_a64_emit_b(e);
 }
 
-/*
- * The probe (jit_chain.h, THE PROBE), entered from an exit that missed its
- * slot with the target in W0, the run header in X1 and the exit's slot in W4.
- * Every exit that jumps here is bound first, to its entry.
- */
-static void emit_chain_probe(BlockCtx *c) {
+/* To the guest EIP in W0, for an exit whose target varies: the slot is asked
+   whether it is linked to that address, and then the front array. Every
+   producer of W0 writes a W register, so X0 is the zero-extended EIP the 64-bit
+   compare needs. */
+static void emit_chained_exit(BlockCtx *c, int64_t slot) {
   X86pA64Emit *e = c->e;
-  unsigned i;
-  if (!c->nchain_probes) {
-    return;
-  }
-  for (i = 0; i < c->nchain_probes; i++) {
-    x86p_a64_emit_bind(e, c->chain_probes[i]);
-  }
-  x86p_a64_emit_mov_w_w(e, kA64X2, kA64X0);
-  x86p_a64_emit_lsr_w_imm(e, kA64X2, JC_BLOCK_FRONT_SHIFT);
-  x86p_a64_emit_alu_w_imm(e, kA64And, kA64X2, JC_BLOCK_FRONT_SLOTS - 1u);
-  _Static_assert(sizeof(JcBlockFront) == 16u, "the probe scales the front index by a shift of 4");
-  x86p_a64_emit_shl_w_imm(e, kA64X2, 4u);
-  x86p_a64_emit_mov_x_imm64(e, kA64X3, (uint64_t)(uintptr_t)x86p_jit_chain_front(c->chain));
-  x86p_a64_emit_alu_x_x(e, kA64Add, kA64X2, kA64X3);
-  x86p_a64_emit_load64(e, kA64X3, kA64X2, (int32_t)offsetof(JcBlockFront, guest));
-  x86p_a64_emit_cmp_x_x(e, kA64X0, kA64X3);
-  leave_on(c, x86p_a64_emit_bcc(e, kA64CondNe));
-  /* The host goes to X3, which the transfer checks leave alone; they use X2.
-     A NULL host marks an address the cache refuses. Rm = 31 is XZR in the
-     shifted-register compare. */
-  x86p_a64_emit_load64(e, kA64X3, kA64X2, (int32_t)offsetof(JcBlockFront, host));
-  x86p_a64_emit_cmp_x_x(e, kA64X3, (X86pA64Reg)31);
-  leave_on(c, x86p_a64_emit_bcc(e, kA64CondEq));
-  emit_transfer_checks(c);
-  x86p_a64_emit_store32(e, kA64X1, (int32_t)offsetof(X86pJitChainRun, pending), (X86pA64Reg)31); /* Rt = 31 is WZR */
-  x86p_a64_emit_alu_x_imm(e, kA64Add, kA64X3, (uint32_t)x86p_jit_chain_entry_offset());
-  x86p_a64_emit_br(e, kA64X3);
+  X86pA64EmitSite miss;
+  const int32_t at = emit_slot(c, slot);
+  x86p_a64_emit_load64(e, kA64X2, kA64X3, at + (int32_t)offsetof(X86pJitChainSlot, guest));
+  x86p_a64_emit_cmp_x_x(e, kA64X0, kA64X2);
+  miss = x86p_a64_emit_bcc(e, kA64CondNe);
+  x86p_a64_emit_load64(e, kA64X2, kA64X3, at + (int32_t)offsetof(X86pJitChainSlot, host));
+  x86p_a64_emit_br(e, kA64X2);
+
+  x86p_a64_emit_bind(e, miss);
+  x86p_jit_chain_describe(c->chain, slot, 0u, c->eip);
+  way_out(c, slot, kWayProbe);
 }
 
-/* The one return every chained exit's failure shares: the slot in W4 named
-   as pending, the guest EIP in W0 stored, and back to the dispatcher. */
-static void emit_chain_leave(BlockCtx *c) {
-  unsigned i;
-  if (!c->nchain_leaves) {
-    return;
-  }
-  for (i = 0; i < c->nchain_leaves; i++) {
-    x86p_a64_emit_bind(c->e, c->chain_leaves[i]);
-  }
-  x86p_a64_emit_store32(c->e, kA64X1, (int32_t)offsetof(X86pJitChainRun, pending), kA64X4);
-  emit_epilogue_from(c, kA64X0, kX86pJitExitBlockEnd);
-}
-
-/*
- * The exit to one constant guest address through slot `slot`, linked to that
- * address or not at all and never to a run's stop (jit_chain.h): the budget is
- * the one thing asked before the jump, which an unlinked slot aims at `miss`.
- * There the transfer it counted is taken back, and the exit returns naming its
- * slot.
- */
+/* To one constant guest address, linked to it or not at all: nothing is asked,
+   and an unlinked slot names the way out. */
 static void emit_direct_exit(BlockCtx *c, int64_t slot, uint32_t next_eip) {
   X86pA64Emit *e = c->e;
-  const int32_t budget = (int32_t)offsetof(X86pJitChainRun, budget);
-  const int32_t last = (int32_t)offsetof(X86pJitChainRun, last);
-  X86pA64EmitSite spent;
-
-  x86p_a64_emit_mov_x_imm64(e, kA64X1, (uint64_t)x86p_jit_chain_base(c->chain));
-  x86p_a64_emit_load64(e, kA64X2, kA64X1, budget);
-  x86p_a64_emit_mov_w_imm32(e, kA64X0, next_eip);
-  x86p_a64_emit_subs_x_imm(e, kA64X2, 1u);
-  x86p_a64_emit_store64(e, kA64X1, budget, kA64X2);
-  spent = x86p_a64_emit_bcc(e, kA64CondEq);
-  x86p_a64_emit_store32(e, kA64X1, last, kA64X0);
-  x86p_a64_emit_load64(
-      e, kA64X2, kA64X1, x86p_jit_chain_slot_disp(c->chain, slot) + (int32_t)offsetof(X86pJitChainSlot, host));
+  const int32_t at = emit_slot(c, slot);
+  x86p_a64_emit_load64(e, kA64X2, kA64X3, at + (int32_t)offsetof(X86pJitChainSlot, host));
   x86p_a64_emit_br(e, kA64X2);
 
   x86p_jit_chain_set_miss(c->chain, slot, x86p_a64_emit_label(e));
-  x86p_a64_emit_load64(e, kA64X2, kA64X1, budget);
-  x86p_a64_emit_alu_x_imm(e, kA64Add, kA64X2, 1u);
-  x86p_a64_emit_store64(e, kA64X1, budget, kA64X2);
-  x86p_a64_emit_store32_imm(e, kA64X1, last, c->eip);
-  x86p_a64_emit_bind(e, spent);
-  x86p_a64_emit_mov_w_imm32(e, kA64X4, (uint32_t)slot + 1u);
-  leave_on(c, x86p_a64_emit_b(e));
+  x86p_jit_chain_describe(c->chain, slot, next_eip, c->eip);
+  way_out(c, slot, kWayMiss);
 }
 
 /* A slot for one exit of the block, or -1 for an exit that only returns. */
@@ -343,14 +191,13 @@ void emit_loop_back(BlockCtx *c) {
   X86pA64Emit *e = c->e;
   const int32_t budget = (int32_t)offsetof(X86pJitChainRun, budget);
   X86pA64EmitSite stopped;
-  x86p_a64_emit_mov_x_imm64(e, kA64X1, (uint64_t)x86p_jit_chain_base(c->chain));
   x86p_a64_emit_mov_w_imm32(e, kA64X0, c->eip);
-  x86p_a64_emit_load32(e, kA64X2, kA64X1, (int32_t)offsetof(X86pJitChainRun, stop));
+  x86p_a64_emit_load32(e, kA64X2, RUN_REG, (int32_t)offsetof(X86pJitChainRun, stop));
   x86p_a64_emit_cmp_w_w(e, kA64X0, kA64X2);
   stopped = x86p_a64_emit_bcc(e, kA64CondEq);
-  x86p_a64_emit_load64(e, kA64X2, kA64X1, budget);
+  x86p_a64_emit_load64(e, kA64X2, RUN_REG, budget);
   x86p_a64_emit_subs_x_imm(e, kA64X2, 1u);
-  x86p_a64_emit_store64(e, kA64X1, budget, kA64X2);
+  x86p_a64_emit_store64(e, RUN_REG, budget, kA64X2);
   x86p_a64_emit_bind_to(e, x86p_a64_emit_bcc(e, kA64CondNe), c->loop_head);
   x86p_a64_emit_bind(e, stopped);
   emit_epilogue_from(c, kA64X0, kX86pJitExitBlockEnd);
@@ -484,8 +331,6 @@ static void emit_site_refill(BlockCtx *c) {
 
 void emit_tail_routines(BlockCtx *c) {
   emit_site_refill(c);
-  emit_chain_probe(c);
-  emit_chain_leave(c);
 }
 
 void emit_call_indirect_exit(BlockCtx *c, uint32_t return_eip) {
@@ -506,14 +351,6 @@ unsigned x86p_jit_chain_slots_per_block(void) {
 /* A transfer is a BR, in the frame the dispatcher's call opened. */
 uint64_t x86p_jit_chain_transfer_limit(void) {
   return UINT64_MAX;
-}
-
-size_t x86p_jit_chain_entry_offset(void) {
-  uint8_t prologue[X86P_JIT_PROLOGUE_BYTES];
-  X86pA64Emit e;
-  x86p_a64_emit_init(&e, prologue, sizeof prologue);
-  emit_prologue(&e, 0u, 0);
-  return e.len;
 }
 
 void emit_loop(BlockCtx *c, const X86pInsn *insn, uint32_t target, uint32_t next) {

@@ -16,10 +16,11 @@ typedef struct X86pA64FlagRegs {
   int a;
   int b;
   int r;
+  int compare; /* the writer was an FCMP and NZCV still holds it */
 } X86pA64FlagRegs;
 
 static inline X86pA64FlagRegs x86p_a64_flags_in_memory(void) {
-  const X86pA64FlagRegs none = {X86P_A64_FLAG_IN_MEMORY, X86P_A64_FLAG_IN_MEMORY, X86P_A64_FLAG_IN_MEMORY};
+  const X86pA64FlagRegs none = {X86P_A64_FLAG_IN_MEMORY, X86P_A64_FLAG_IN_MEMORY, X86P_A64_FLAG_IN_MEMORY, 0};
   return none;
 }
 
@@ -48,5 +49,9 @@ int x86p_a64_emit_condition_flags(X86pA64Emit *e,
                                   const X86pA64FlagRegs *regs,
                                   X86pA64Cond *cc,
                                   int *constant);
+
+/* The host condition that holds after an FCMP where `cond` does after the x86
+   compare it stands for, or 0 where none does. */
+int x86p_a64_condition_after_fcmp(uint8_t cond, X86pA64Cond *out);
 
 #endif /* X86PORT_JIT_ARM64_COND_H */

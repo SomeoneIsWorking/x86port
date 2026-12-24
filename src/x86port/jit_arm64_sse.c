@@ -100,8 +100,8 @@ static unsigned source(BlockCtx *c, unsigned scratch, const X86pInsn *insn, uint
   const X86pOperand *s = &insn->operand[1];
   if (s->kind == kX86pOperandMem) {
     const unsigned bytes = x86p_simd_memory_bytes(insn);
-    emit_mem_prepare_w(c, s, pc, (int)bytes);
-    x86p_a64_emit_load_v(c->e, bytes, scratch, HOSTPTR_REG, 0);
+    c->host_at = emit_host_operand(c, s, pc, (int)bytes);
+    x86p_a64_emit_load_v(c->e, bytes, scratch, c->host_at.base, c->host_at.disp);
     return scratch;
   }
   if (s->kind == kX86pOperandReg) {
@@ -117,10 +117,12 @@ static void cold_call(BlockCtx *c, const X86pInsn *insn, X86pA64EmitSite site, u
   const X86pSimdCallShape call = x86p_jit_simd_call_shape(insn);
   X86pA64ColdSimd *cold = &c->cold_simd[c->ncold_simd++];
   cold->site = site;
-  cold->resume = x86p_a64_emit_label(c->e);
   cold->shape = call.shape;
   cold->immediate = call.immediate;
   cold->memory = call.memory != NULL;
+  cold->at = c->host_at;
+  cold->bases = x86p_a64_emit_bases_held(c->e);
+  cold->resume = x86p_a64_emit_resume(c->e);
   cold->dirty = dirty;
   cold->valid = c->e->vectors.valid;
   c->tail_reserve += COLD_BYTES;
@@ -136,16 +138,26 @@ void emit_sse_tail(BlockCtx *c) {
     const X86pA64ColdSimd *cold = &c->cold_simd[i];
     x86p_a64_emit_bind(c->e, cold->site);
     if (cold->memory) {
-      x86p_a64_emit_mov_x_x(c->e, kA64X1, HOSTPTR_REG);
+      x86p_a64_emit_lea64(c->e, kA64X1, cold->at.base, cold->at.disp);
     } else {
       x86p_a64_emit_mov_x_imm64(c->e, kA64X1, 0u);
     }
     x86p_a64_emit_mov_w_imm32(c->e, kA64X2, cold->shape);
     x86p_a64_emit_mov_w_imm32(c->e, kA64X3, cold->immediate);
-    x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
     c->e->vectors.dirty = cold->dirty;
     c->e->vectors.valid = cold->valid;
-    emit_cpu_call(c->e, (void *)&x86p_jit_simd_call);
+    if (cold->bases) {
+      x86p_a64_emit_push_pair(c->e, kA64X16, kA64X17); /* the way back goes on using them */
+    }
+    if (c->shared) {
+      emit_shared_call(c->e, c->shared->simd_call);
+    } else {
+      x86p_a64_emit_mov_x_x(c->e, kA64X0, CPU_REG);
+      emit_cpu_call(c->e, (void *)&x86p_jit_simd_call);
+    }
+    if (cold->bases) {
+      x86p_a64_emit_pop_pair(c->e, kA64X16, kA64X17);
+    }
     x86p_a64_emit_bind_to(c->e, x86p_a64_emit_b(c->e), cold->resume);
   }
   c->e->vectors.dirty = 0;
@@ -332,8 +344,14 @@ static void emit_compare_flags(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const int single = insn->simd == kX86pSimdComiss || insn->simd == kX86pSimdUcomiss;
   const unsigned b = source(c, B, insn, pc);
   const unsigned a = held(c, &insn->operand[0]);
+  X86pA64Cond cc;
   op3(c, single ? kA64VFcmpS : kA64VFcmpD, 0u, a, b);
-  emit_record_compare(c);
+  /* An x87 run writes itself back before the Jcc, which NZCV need not survive. */
+  if (c->sink_flags && !c->x87_run.open && x86p_a64_condition_after_fcmp(c->sink_cond, &cc)) {
+    emit_sink_compare(c);
+  } else {
+    emit_record_compare(c);
+  }
 }
 
 /* ---- reciprocal estimates --------------------------------------------------- */
@@ -453,8 +471,8 @@ static int emit_conversion(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     const X86pOperand *s = &insn->operand[1];
     const int single = insn->simd == kX86pSimdCvtsi2ss;
     if (s->kind == kX86pOperandMem) {
-      emit_mem_prepare_w(c, s, pc, 4);
-      x86p_a64_emit_load32(c->e, kA64X0, HOSTPTR_REG, 0);
+      const X86pA64HostAt at = emit_host_operand(c, s, pc, 4);
+      x86p_a64_emit_load32(c->e, kA64X0, at.base, at.disp);
     } else {
       x86p_a64_emit_load32(c->e, kA64X0, CPU_REG, reg_off(s->reg));
     }
@@ -529,13 +547,13 @@ static int emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   case kX86pSimdMovhps: {
     const unsigned half = op == kX86pSimdMovhps;
     if (is_memory(d) && is_xmm(s)) {
-      emit_mem_prepare_w(c, d, pc, 8);
+      const X86pA64HostAt at = emit_host_operand(c, d, pc, 8);
       unsigned from = held(c, s);
       if (half) {
         x86p_a64_emit_dup_lane(c->e, 3u, B, from, 1u);
         from = B;
       }
-      x86p_a64_emit_store_v(c->e, 8u, HOSTPTR_REG, 0, from);
+      x86p_a64_emit_store_v(c->e, 8u, at.base, at.disp, from);
       return 1;
     }
     if (!is_xmm(d) || !is_memory(s)) {
@@ -561,12 +579,10 @@ static int emit_move(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
     return 0;
   }
   if (is_xmm(s) && (is_memory(d) || (op == kX86pSimdMovd && is_gpr(d)))) {
-    if (is_memory(d)) {
-      emit_mem_prepare_w(c, d, pc, (int)bytes);
-    }
+    const X86pA64HostAt at = is_memory(d) ? emit_host_operand(c, d, pc, (int)bytes) : (X86pA64HostAt){HOSTPTR_REG, 0};
     const unsigned from = held(c, s);
     if (is_memory(d)) {
-      x86p_a64_emit_store_v(c->e, bytes, HOSTPTR_REG, 0, from);
+      x86p_a64_emit_store_v(c->e, bytes, at.base, at.disp, from);
     } else {
       x86p_a64_emit_store_v(c->e, 4u, CPU_REG, reg_off(d->reg), from);
     }
