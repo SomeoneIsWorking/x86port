@@ -2,6 +2,7 @@
 
 #include "block_cache.h"
 #include "decode.h"
+#include "host_clock.h"
 #if defined(__aarch64__)
 #include "emit_arm64.h"
 #endif
@@ -852,7 +853,9 @@ engine_run(X86pJitEngine *e, X86pCpu *cpu, void *run_user, uint64_t max_steps, c
          mid-sentence, which removed the one number the reader needed. */
       char why[512];
       why[0] = '\0';
+      const uint64_t started = x86p_host_clock_ns();
       host = translate_at(e, cpu, cpu->eip, &st, NULL, why, (unsigned)sizeof why);
+      e->stats.translate_ns += x86p_host_clock_ns() - started;
       if (!host) {
         if (st == kX86pJitOutOfSpace) {
           /* The storage may have JUST learned that this host holds fewer live

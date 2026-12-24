@@ -168,6 +168,7 @@ static void test_engine_matches_interpreter_on_a_looping_program(void) {
   /* Denominators: agreement alone does not prove that translated code ran. */
   CHECK(st.blocks_translated > 0u);
   CHECK(st.blocks_entered > st.blocks_translated); /* the cache was HIT */
+  CHECK(st.translate_ns > 0u);
   CHECK(st.guest_insns_translated > 0u);
   CHECK(st.translate_refusals == 0u);
   printf("    %llu block(s) translated, %llu entered, %llu byte(s) of code, via %s\n",

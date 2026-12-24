@@ -94,6 +94,9 @@ typedef struct X86pJitEngineStats {
    */
   uint64_t blocks_reentered;
   uint64_t blocks_translated;
+  /* Wall time spent translating, refused translations included. Read once a
+     frame beside blocks_translated, it says what new code cost that frame. */
+  uint64_t translate_ns;
   uint64_t guest_insns_translated; /* summed at TRANSLATION, where it is known */
   /* Jcc and SETcc emitted, and how many of those the backend lowered to the
      host's own condition codes instead of a call to x86p_cond. Summed at

@@ -216,6 +216,7 @@ add_library(x86port_runtime STATIC
   src/x86port/jit_flag_liveness.c
   src/x86port/jit_leaf_sites.c
   src/x86port/jit_chain_census.c
+  src/x86port/host_clock.c
   src/x86port/jit_profile.c
   src/x86port/jit_engine.c)
 target_link_libraries(x86port_runtime PRIVATE x86p_softfloat)
@@ -231,6 +232,8 @@ if(NOT WIN32)
   target_link_libraries(x86port_runtime PRIVATE m)
 endif()
 x86p_strict_target(x86port_runtime)
+
+add_subdirectory(tools/slice)
 
 # Tests and tools belong to THIS project, not to whoever consumes it. A port
 # that pulls x86port in with add_subdirectory would otherwise inherit every
