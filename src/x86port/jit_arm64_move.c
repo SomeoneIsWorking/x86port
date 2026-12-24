@@ -144,10 +144,28 @@ void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, in
   x86p_a64_emit_add_x_x_x(c->e, HOSTPTR_REG, MEM_BASE_REG, checked_offset(c, linear_address(c->e, o), insn_eip, w));
 }
 
+int ebp_frame_after(int frame, const X86pInsn *insn) {
+  const X86pOperand *const to = &insn->operand[0], *const from = &insn->operand[1];
+  if (insn->op == (uint8_t)kX86pInsnLeave || insn->op == (uint8_t)kX86pInsnPopad) {
+    return 0;
+  }
+  if (insn->op == (uint8_t)kX86pInsnXchg && from->kind == kX86pOperandReg && from->reg == (int)kX86pEbp) {
+    return 0;
+  }
+  if (insn->op == (uint8_t)kX86pInsnPush || to->kind != kX86pOperandReg || to->size == 1u || to->reg != (int)kX86pEbp) {
+    return frame;
+  }
+  if (insn->op == (uint8_t)kX86pInsnLea) {
+    return from->base == (int)kX86pEsp || (frame && from->base == (int)kX86pEbp);
+  }
+  return insn->op == (uint8_t)kX86pInsnMov && from->kind == kX86pOperandReg && from->reg == (int)kX86pEsp;
+}
+
 /* Whether an access to `o` is ordered: guest threads run in parallel, and the
    operand is not in the thread's own stack or environment block. */
 static int is_ordered(const BlockCtx *c, const X86pOperand *o) {
-  return c->parallel && o->base != (int)kX86pEsp && o->seg != (uint8_t)kX86pSegFs && o->seg != (uint8_t)kX86pSegGs;
+  return c->parallel && o->base != (int)kX86pEsp && !(c->ebp_frame && o->base == (int)kX86pEbp) &&
+         o->seg != (uint8_t)kX86pSegFs && o->seg != (uint8_t)kX86pSegGs;
 }
 
 /* The host address of the operand, less the displacement the access itself is to

@@ -585,6 +585,11 @@ static int evict_for_room(X86pJitEngine *e, char *reason, unsigned reason_len) {
   return 1;
 }
 
+/* Whether EBP is where a frame of the running stack would have it: a little above ESP. */
+static int ebp_in_stack(const X86pCpu *cpu) {
+  return cpu->reg[kX86pEbp] - cpu->reg[kX86pEsp] < 0x10000u;
+}
+
 /* Translate the block at `eip`, publish it, and record it. Returns the exec
    address, or NULL with `st` saying why. When it returns non-NULL and
    `out_blk` is non-NULL, `*out_blk` describes the block that was translated. */
@@ -614,6 +619,7 @@ static void *translate_at(X86pJitEngine *e,
                                    cpu->x87.double_arith && !cpu->x87.op_census &&
                                        x86p_x87_double_control_applies(cpu->x87.control),
                                    e->parallel,
+                                   ebp_in_stack(cpu),
                                    e->flag_flow,
                                    NULL}; /* the storage names its shared code */
   *st = x86p_jit_storage_translate(e->storage, e->mem, eip, &env, &blk, reason, reason_len);

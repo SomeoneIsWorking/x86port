@@ -490,6 +490,7 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
   ctx.plan.edge_guard = mem->edge_guard;
   ctx.x87_double = env ? env->x87_double : 0;
   ctx.parallel = env ? env->parallel : 0;
+  int ebp_frame = env ? env->ebp_in_stack : 0;
   ctx.chain = env ? env->chain : NULL;
   /* A leaf returns into the block through a chained exit. */
   if (ctx.chain && env->leaf) {
@@ -566,6 +567,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       stopper = insn.mnemonic;
       break;
     }
+
+    ctx.ebp_frame = ebp_frame;
+    ebp_frame = ebp_frame_after(ebp_frame, &insn);
 
     if (is_followed_jump(&ctx, &insn)) {
       emit_sunk_flags(&ctx);

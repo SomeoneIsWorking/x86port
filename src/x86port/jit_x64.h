@@ -406,9 +406,14 @@ typedef struct X86pJitLeafSites X86pJitLeafSites;
  *   - `parallel`: other host threads run guest code on the same memory, each
  *     through its own engine. LOCK-prefixed forms and XCHG with memory are
  *     then host atomics, and integer accesses keep x86's memory order; on
- *     ARM64 the stack through ESP, FS and GS stay plain, being one thread's
- *     own, and so do x87 and SSE operands, which the integer accesses around
+ *     ARM64 the stack through ESP or a frame's EBP, FS and GS stay plain,
+ *     being one thread's own, and so do x87 and SSE operands, which the integer accesses around
  *     them order. The WebAssembly backend ignores it.
+ *
+ *   - `ebp_in_stack`: EBP points into the running thread's stack as the block
+ *     is translated. Compiled code uses EBP in one block for a frame or for
+ *     something else, not for both, so with `parallel` ARM64 takes [EBP] there
+ *     for the thread's own memory, until the block writes EBP.
  *
  * A backend that does not chain or call leaves ignores those fields; the
  * dispatcher then runs every call the ordinary way.
@@ -456,6 +461,7 @@ typedef struct X86pJitTranslateEnv {
   X86pJitLeafSites *leaf_sites;
   int x87_double;
   int parallel;
+  int ebp_in_stack;
   X86pJitFlagFlow flag_flow;
   const X86pJitShared *shared; /* NULL: the block stands alone */
 } X86pJitTranslateEnv;

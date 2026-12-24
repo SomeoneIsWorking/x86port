@@ -2,6 +2,7 @@
    guest memory (x86p_jit_engine_set_parallel): locked forms are atomic and do
    what the interpreter does, and plain accesses keep x86's memory order. */
 #include "cpu_compare.h"
+#include "emit_arm64.h"
 #include "exec.h"
 #include "jit_engine.h"
 #include "jit_x64.h"
@@ -345,11 +346,65 @@ static void test_plain_accesses_keep_their_order(void) {
   CHECK(workers[1].cpu.reg[kX86pEbx] == 0u, "%u number(s) older than their flag", workers[1].cpu.reg[kX86pEbx]);
 }
 
+/* ---- which accesses are ordered ------------------------------------------------------- */
+
+#if defined(__aarch64__)
+/* The ordered accesses in the translation of `code`, or -1. */
+static int count_ordered(const uint8_t *code, size_t length, int ebp_in_stack) {
+  static _Alignas(16) uint32_t out[1u << 15];
+  const X86pJitTranslateEnv env = {.parallel = 1, .ebp_in_stack = ebp_in_stack};
+  X86pJitBlock block;
+  char reason[256] = {0};
+  int count = 0;
+  memcpy(g_guest + 0x1400u, code, length);
+  if (x86p_jit_translate_bounded(&g_mem, kBase + 0x1400u, out, sizeof out, &env, &block, reason, sizeof reason) !=
+      kX86pJitOk) {
+    printf("translate: %s\n", reason);
+    return -1;
+  }
+  for (size_t at = 0; at < block.host_bytes / 4u; ++at) {
+    count += x86p_a64_plain_access(out[at]) != 0u;
+  }
+  return count;
+}
+
+static void test_a_frame_is_the_threads_own(void) {
+  static const struct {
+    const char *name;
+    uint8_t code[12];
+    uint8_t length;
+    int elsewhere, in_stack; /* ordered accesses, by where EBP points on entry */
+  } kBlocks[] = {
+      {"mov [ebp-4], eax; mov ecx, [ebp+8]; ret", {0x89, 0x45, 0xFC, 0x8B, 0x4D, 0x08, 0xC3}, 7, 2, 0},
+      {"mov [esi+ebp], eax; ret", {0x89, 0x44, 0x2E, 0x00, 0xC3}, 5, 1, 1},
+      {"push ebp; mov ebp, esp; mov [ebp-4], eax; ret", {0x55, 0x8B, 0xEC, 0x89, 0x45, 0xFC, 0xC3}, 7, 0, 0},
+      {"lea ebp, [esp-64]; mov [ebp], eax; ret", {0x8D, 0x6C, 0x24, 0xC0, 0x89, 0x45, 0x00, 0xC3}, 8, 0, 0},
+      {"mov [ebp], eax; pop ebp; mov [ebp], eax; ret", {0x89, 0x45, 0x00, 0x5D, 0x89, 0x45, 0x00, 0xC3}, 8, 2, 1},
+      {"mov ebp, ecx; mov [ebp], eax; ret", {0x8B, 0xE9, 0x89, 0x45, 0x00, 0xC3}, 6, 1, 1},
+      {"mov ch, al; mov [ebp], eax; ret", {0x8A, 0xE8, 0x89, 0x45, 0x00, 0xC3}, 6, 1, 0},
+  };
+  for (size_t i = 0; i < sizeof kBlocks / sizeof kBlocks[0]; ++i) {
+    const int elsewhere = count_ordered(kBlocks[i].code, kBlocks[i].length, 0);
+    const int in_stack = count_ordered(kBlocks[i].code, kBlocks[i].length, 1);
+    CHECK(elsewhere == kBlocks[i].elsewhere && in_stack == kBlocks[i].in_stack,
+          "%s: %d and %d ordered access(es), not %d and %d",
+          kBlocks[i].name,
+          elsewhere,
+          in_stack,
+          kBlocks[i].elsewhere,
+          kBlocks[i].in_stack);
+  }
+}
+#endif
+
 static void test_all(void) {
   t_fixed = 0u;
   test_forms_match_the_interpreter();
   test_no_update_is_lost();
   test_plain_accesses_keep_their_order();
+#if defined(__aarch64__)
+  test_a_frame_is_the_threads_own();
+#endif
 }
 
 int main(void) {

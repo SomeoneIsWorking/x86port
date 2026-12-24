@@ -298,6 +298,7 @@ typedef struct BlockCtx {
   int unobserved;
   int x87_double; /* X86pJitTranslateEnv.x87_double */
   int parallel;   /* X86pJitTranslateEnv.parallel */
+  int ebp_frame;  /* EBP holds a frame of this thread's stack at this instruction */
   X87Run x87_run;
   X86pA64ColdSimd cold_simd[MAX_INSNS];
   unsigned ncold_simd;
@@ -311,6 +312,9 @@ typedef struct BlockCtx {
  * must be refused.
  */
 void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, int w);
+
+/* Whether EBP holds a frame of the thread's stack after `insn`, given that it did before (`frame`). */
+int ebp_frame_after(int frame, const X86pInsn *insn);
 
 /* The same for one load or store of `w` bytes, in whatever register the address
    is in, less the displacement that access takes as its own. */
