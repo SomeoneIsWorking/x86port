@@ -233,6 +233,8 @@ if(NOT WIN32)
 endif()
 x86p_strict_target(x86port_runtime)
 
+add_subdirectory(tools/slice)
+
 # Tests and tools belong to THIS project, not to whoever consumes it. A port
 # that pulls x86port in with add_subdirectory would otherwise inherit every
 # test here into its own ctest run, where a failure says nothing about the
