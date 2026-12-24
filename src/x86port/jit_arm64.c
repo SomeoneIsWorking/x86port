@@ -464,7 +464,9 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
   ctx.plan.lo = mem->lo;
   ctx.plan.size = mem->size;
   ctx.plan.guard_above = mem->guard_above;
+  ctx.plan.edge_guard = mem->edge_guard;
   ctx.x87_double = env ? env->x87_double : 0;
+  ctx.parallel = env ? env->parallel : 0;
   ctx.chain = env ? env->chain : NULL;
   /* A leaf returns into the block through a chained exit. */
   if (ctx.chain && env->leaf) {
@@ -529,7 +531,12 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
       break;
     }
 
-    if (!can_emit(&insn)) {
+    const int emittable = can_emit(&insn);
+    const uint32_t locked = ctx.parallel ? x86p_jit_locked_operation(&insn) : 0u;
+    if (locked != 0u) {
+      insn.op = (uint8_t)kX86pInsnLockedRmw;
+    }
+    if (!emittable) {
       if (count == 0) {
         say(reason, reason_len, "%s at %08X has no JIT emitter in this build", insn.mnemonic, pc);
         return kX86pJitUnsupportedAtEntry;
@@ -646,6 +653,11 @@ X86pJitStatus x86p_jit_translate_bounded(const X86pMem *mem,
 
     switch (insn.op) {
     case kX86pInsnNop:
+      break;
+    case kX86pInsnLockedRmw:
+      emit_locked(&ctx, &insn, locked, pc);
+      last_kind = -1;
+      last_w = -1;
       break;
     case kX86pInsnShld:
     case kX86pInsnShrd:

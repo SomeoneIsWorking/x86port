@@ -144,11 +144,58 @@ void emit_mem_prepare_w(BlockCtx *c, const X86pOperand *o, uint32_t insn_eip, in
   x86p_a64_emit_add_x_w_uxtw(c->e, HOSTPTR_REG, MEM_BASE_REG, checked_offset(c, linear_address(c->e, o), insn_eip, w));
 }
 
+/* Whether an access to `o` is ordered: guest threads run in parallel, and the
+   operand is not in the thread's own stack or environment block. */
+static int is_ordered(const BlockCtx *c, const X86pOperand *o) {
+  return c->parallel && o->base != (int)kX86pEsp && o->seg != (uint8_t)kX86pSegFs && o->seg != (uint8_t)kX86pSegGs;
+}
+
+/* EA_REG = the host address the operand's access takes the returned displacement
+   from. A small one stays in the instruction where the edges of the space are
+   guarded (X86pMem.edge_guard): a sum that wraps there faults either way. */
+static int32_t emit_ordered_address(BlockCtx *c, const X86pOperand *o, uint32_t pc, int w) {
+  X86pOperand at = *o;
+  int32_t disp = 0;
+  if ((o->base >= 0 || o->index >= 0) && x86p_a64_ordered_takes(o->disp) && plan_is_guarded(&c->plan, w) &&
+      c->plan.edge_guard >= 256u + 4u) {
+    disp = o->disp;
+    at.disp = 0;
+  }
+  x86p_a64_emit_add_x_w_uxtw(c->e, EA_REG, MEM_BASE_REG, checked_offset(c, linear_address(c->e, &at), pc, w));
+  return disp;
+}
+
+void emit_host_load(BlockCtx *c, X86pA64Reg dst, const X86pOperand *o, int w) {
+  if (is_ordered(c, o)) {
+    x86p_a64_emit_load_ordered(c->e, w, dst, HOSTPTR_REG, 0);
+    return;
+  }
+  emit_load_w(c->e, dst, HOSTPTR_REG, 0, w);
+}
+
+void emit_host_store(BlockCtx *c, const X86pOperand *o, X86pA64Reg src, int w) {
+  if (is_ordered(c, o)) {
+    x86p_a64_emit_store_ordered(c->e, w, HOSTPTR_REG, 0, src);
+    return;
+  }
+  emit_store_w(c->e, HOSTPTR_REG, 0, src, w);
+}
+
 void emit_guest_load(BlockCtx *c, X86pA64Reg dst, const X86pOperand *o, uint32_t pc, int w) {
+  if (is_ordered(c, o)) {
+    const int32_t disp = emit_ordered_address(c, o, pc, w);
+    x86p_a64_emit_load_ordered(c->e, w, dst, EA_REG, disp);
+    return;
+  }
   x86p_a64_emit_load_at(c->e, w, dst, MEM_BASE_REG, checked_offset(c, linear_address(c->e, o), pc, w));
 }
 
 void emit_guest_store(BlockCtx *c, const X86pOperand *o, X86pA64Reg src, uint32_t pc, int w) {
+  if (is_ordered(c, o)) {
+    const int32_t disp = emit_ordered_address(c, o, pc, w);
+    x86p_a64_emit_store_ordered(c->e, w, EA_REG, disp, src);
+    return;
+  }
   x86p_a64_emit_store_at(c->e, w, MEM_BASE_REG, checked_offset(c, linear_address(c->e, o), pc, w), src);
 }
 

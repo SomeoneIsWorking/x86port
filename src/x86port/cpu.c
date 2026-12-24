@@ -333,6 +333,43 @@ void x86p_cpu_cmpxchg(X86pCpu *cpu, void *destination, uint32_t source, uint32_t
   }
 }
 
+void x86p_cpu_locked(X86pCpu *cpu, void *destination, uint32_t value, uint32_t operation, uint32_t width) {
+  const uint32_t mask = width == 4u ? UINT32_MAX : (1u << (width * 8u)) - 1u;
+  const uint32_t which = operation & 0xFFu;
+  const X86pFlags before = cpu->flags;
+  uint32_t old = 0u;
+  memcpy(&old, destination, width);
+  for (;;) {
+    uint32_t desired;
+    cpu->flags = before;
+    switch (operation & ~0xFFu) {
+    case X86P_LOCKED_ALU:
+      desired = x86p_alu((X86pAluOp)which, old, value & mask, (int)width, &cpu->flags);
+      break;
+    case X86P_LOCKED_UNARY:
+      desired = x86p_alu_unary((X86pAluUnOp)which, old, (int)width, &cpu->flags);
+      break;
+    case X86P_LOCKED_BIT: {
+      uint32_t flags = x86p_eflags(&cpu->flags);
+      desired = x86p_bit_apply((X86pBitOp)which, old, value & (width * 8u - 1u), &flags);
+      x86p_flags_set_explicit(&cpu->flags, flags);
+      break;
+    }
+    default:
+      desired = x86p_reg_read(cpu, (int)value, (int)width);
+      break;
+    }
+    const uint32_t seen = atomic_compare_exchange_w(destination, old, desired & mask, width);
+    if (seen == old) {
+      break;
+    }
+    old = seen;
+  }
+  if (operation == X86P_LOCKED_XCHG) {
+    x86p_reg_write(cpu, (int)value, (int)width, old);
+  }
+}
+
 void x86p_cpu_cmpxchg8b(X86pCpu *cpu, void *destination) {
   uint64_t seen = ((uint64_t)cpu->reg[kX86pEdx] << 32) | cpu->reg[kX86pEax];
   const uint64_t desired = ((uint64_t)cpu->reg[kX86pEcx] << 32) | cpu->reg[kX86pEbx];

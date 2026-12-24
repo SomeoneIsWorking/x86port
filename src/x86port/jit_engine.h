@@ -397,6 +397,21 @@ int x86p_jit_engine_set_run_stop(X86pJitEngine *e, X86pJitRunStopFn fn, char *re
 int x86p_jit_engine_set_host_state(X86pJitEngine *e, uint32_t state, char *reason, unsigned reason_len);
 
 /*
+ * Other host threads run guest code on the same guest memory meanwhile, each
+ * through an engine of its own (X86pJitTranslateEnv.parallel). An engine still
+ * runs on one thread at a time. Set before the first translation; refused, with
+ * 0 and a reason, after it.
+ *
+ * ON ARM64 THE EMBEDDER THEN HANDLES SIGBUS: an ordered access whose bytes
+ * cross a 16-byte line faults there, where x86 performs it, though never as
+ * one. The handler, on the thread that faulted, gives the faulting host address
+ * to x86p_jit_engine_fix_misaligned and returns when that says 1: the
+ * instruction is now a plain access and runs again. 0 is some other fault.
+ */
+int x86p_jit_engine_set_parallel(X86pJitEngine *e, int parallel, char *reason, unsigned reason_len);
+int x86p_jit_engine_fix_misaligned(X86pJitEngine *e, const void *host_address);
+
+/*
  * A predicate consulted DURING translation: it must return non-zero for any
  * guest address the consumer's intercept handler would take over, so a block is
  * never translated past one. The intercept predicate above runs only between

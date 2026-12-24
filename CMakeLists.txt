@@ -651,6 +651,12 @@ endif()
 
 if(NOT EMSCRIPTEN)
   # Uses native code-region publication, absent from WASM storage.
+  find_package(Threads REQUIRED)
+  add_executable(test_jit_parallel tests/test_jit_parallel.c)
+  target_link_libraries(test_jit_parallel PRIVATE x86port_runtime x86port_test_oracle Threads::Threads)
+  x86p_strict_target(test_jit_parallel)
+  add_test(NAME test_jit_parallel COMMAND test_jit_parallel)
+  set_tests_properties(test_jit_parallel PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test_jit_control tests/test_jit_control.c)
   target_link_libraries(test_jit_control PRIVATE x86port_runtime x86port_test_oracle)
   x86p_strict_target(test_jit_control)

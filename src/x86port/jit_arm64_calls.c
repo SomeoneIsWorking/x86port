@@ -64,6 +64,30 @@ void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   emit_call_with_cpu(c, (void *)&x86p_cpu_bit);
 }
 
+/* The forms of x86p_jit_locked_operation. */
+void emit_locked(BlockCtx *c, const X86pInsn *insn, uint32_t operation, uint32_t pc) {
+  const X86pOperand *a = &insn->operand[0], *b = &insn->operand[1];
+  const X86pOperand *memory = a->kind == kX86pOperandMem ? a : b;
+  const X86pOperand *other = memory == a ? b : a;
+  const int w = memory->size;
+  if ((operation & ~0xFFu) == X86P_LOCKED_BIT && other->kind == kX86pOperandReg) {
+    emit_bit_string_prepare(c, memory, other, pc);
+  } else {
+    emit_mem_prepare_w(c, memory, pc, w);
+  }
+  x86p_a64_emit_mov_x_x(c->e, kA64X1, HOSTPTR_REG);
+  if (operation == X86P_LOCKED_XCHG) {
+    x86p_a64_emit_mov_w_imm32(c->e, kA64X2, (uint32_t)other->reg);
+  } else if (insn->operands == 2 && other->kind == kX86pOperandReg) {
+    emit_load_w(c->e, kA64X2, CPU_REG, reg_off_w(other->reg, other->size), other->size);
+  } else {
+    x86p_a64_emit_mov_w_imm32(c->e, kA64X2, insn->operands == 2 ? other->imm : 0u);
+  }
+  x86p_a64_emit_mov_w_imm32(c->e, kA64X3, operation);
+  x86p_a64_emit_mov_w_imm32(c->e, kA64X4, (uint32_t)w);
+  emit_call_with_cpu(c, (void *)&x86p_cpu_locked);
+}
+
 void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc) {
   const X86pOperand *dst = &insn->operand[0], *src = &insn->operand[1];
   if (src->kind == kX86pOperandMem) {

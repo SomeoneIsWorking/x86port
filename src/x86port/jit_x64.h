@@ -393,6 +393,13 @@ typedef struct X86pJitLeafSites X86pJitLeafSites;
  *     change the mode between two entries of one block, so a block that uses
  *     it still proves the mode at run time, each time it is entered.
  *
+ *   - `parallel`: other host threads run guest code on the same memory, each
+ *     through its own engine. LOCK-prefixed forms and XCHG with memory are
+ *     then host atomics, and integer accesses keep x86's memory order; on
+ *     ARM64 the stack through ESP, FS and GS stay plain, being one thread's
+ *     own, and so do x87 and SSE operands, which the integer accesses around
+ *     them order. The WebAssembly backend ignores it.
+ *
  * A backend that does not chain or call leaves ignores those fields; the
  * dispatcher then runs every call the ordinary way.
  */
@@ -404,6 +411,7 @@ typedef struct X86pJitTranslateEnv {
   void *leaf_user;
   X86pJitLeafSites *leaf_sites;
   int x87_double;
+  int parallel;
 } X86pJitTranslateEnv;
 
 /* As x86p_jit_translate, in the environment `env` (which may be NULL: that is

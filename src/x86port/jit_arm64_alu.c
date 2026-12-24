@@ -24,12 +24,12 @@ void emit_alu_helper(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   if (mem_dst) {
     emit_mem_prepare_w(c, dst, insn_eip, w);
     x86p_a64_emit_push_pair(e, HOSTPTR_REG, FAULTPC_REG);
-    emit_load_w(e, kA64X1, HOSTPTR_REG, 0, w); /* a */
+    emit_host_load(c, kA64X1, dst, w); /* a */
   } else {
     emit_load_w(e, kA64X1, CPU_REG, reg_off_w(dst->reg, w), w); /* a */
   }
   if (src->kind == kX86pOperandMem) {
-    emit_load_w(e, kA64X2, HOSTPTR_REG, 0, w);
+    emit_host_load(c, kA64X2, src, w);
   } else if (src->kind == kX86pOperandImm) {
     x86p_a64_emit_mov_w_imm32(e, kA64X2, src->imm & x86p_width_mask(w)); /* b */
   } else {
@@ -45,7 +45,7 @@ void emit_alu_helper(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
   }
   if (alu_writes_dest(insn->alu)) {
     if (mem_dst) {
-      emit_store_w(e, HOSTPTR_REG, 0, kA64X0, w);
+      emit_host_store(c, dst, kA64X0, w);
     } else {
       emit_store_w(e, CPU_REG, reg_off_w(dst->reg, w), kA64X0, w);
     }
@@ -71,7 +71,7 @@ void emit_mul32(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip) {
 
   if (operand->kind == kX86pOperandMem) {
     emit_mem_prepare_w(c, operand, insn_eip, width);
-    emit_load_w(c->e, kA64X1, HOSTPTR_REG, 0, width);
+    emit_host_load(c, kA64X1, operand, width);
   } else {
     emit_load_w(c->e, kA64X1, CPU_REG, reg_off_w(operand->reg, width), width);
   }

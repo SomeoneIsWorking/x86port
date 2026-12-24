@@ -202,7 +202,7 @@ void emit_alu_inline(BlockCtx *c,
 
   if (mem_dst && writes_dest) {
     emit_mem_prepare_w(c, dst, insn_eip, w);
-    emit_load_w(e, a, HOSTPTR_REG, 0, w);
+    emit_host_load(c, a, dst, w);
   } else if (mem_dst) {
     emit_guest_load(c, a, dst, insn_eip, w);
   }
@@ -245,7 +245,7 @@ void emit_alu_inline(BlockCtx *c,
     return;
   }
   if (mem_dst) {
-    emit_store_w(e, HOSTPTR_REG, 0, r, w);
+    emit_host_store(c, dst, r, w);
     return;
   }
   if (r == guest_reg(dst->reg)) {
@@ -321,7 +321,7 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
     return by_cl ? SHIFT_FLAGS_UNKNOWN : (int)kind;
   }
   if (dst->kind == kX86pOperandMem) {
-    emit_load_w(e, kA64X0, HOSTPTR_REG, 0, w);
+    emit_host_load(c, kA64X0, dst, w);
   } else {
     emit_load_w(e, kA64X0, CPU_REG, reg_off_w(dst->reg, w), w);
   }
@@ -347,7 +347,7 @@ int emit_shift_inline(BlockCtx *c, const X86pInsn *insn, int flags_dead, uint32_
     emit_record_flags(c, kA64X0, kA64X1, kA64X2, kind, w);
   }
   if (dst->kind == kX86pOperandMem) {
-    emit_store_w(e, HOSTPTR_REG, 0, kA64X2, w);
+    emit_host_store(c, dst, kA64X2, w);
   } else {
     emit_store_w(e, CPU_REG, reg_off_w(dst->reg, w), kA64X2, w);
   }
@@ -487,7 +487,7 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
   if (insn->alu == (uint8_t)kX86pAluNot) {
     if (is_mem) {
       emit_mem_prepare_w(c, o, insn_eip, w);
-      emit_load_w(c->e, kA64X0, HOSTPTR_REG, 0, w);
+      emit_host_load(c, kA64X0, o, w);
     } else {
       emit_load_w(c->e, kA64X0, CPU_REG, reg_off_w(o->reg, w), w);
     }
@@ -496,7 +496,7 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
       x86p_a64_emit_alu_w_imm(c->e, kA64And, kA64X0, width_mask(w));
     }
     if (is_mem) {
-      emit_store_w(c->e, HOSTPTR_REG, 0, kA64X0, w);
+      emit_host_store(c, o, kA64X0, w);
     } else {
       emit_store_w(c->e, CPU_REG, reg_off_w(o->reg, w), kA64X0, w);
     }
@@ -515,7 +515,7 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
     if (!flags_dead && carry_live) {
       x86p_a64_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
     }
-    emit_load_w(c->e, kA64X0, HOSTPTR_REG, 0, w);
+    emit_host_load(c, kA64X0, o, w);
   } else {
     if (!flags_dead && carry_live) {
       x86p_a64_emit_store8_reg(c->e, CPU_REG, FLAG_CARRY_IN, CARRY_REG);
@@ -552,7 +552,7 @@ int emit_alu_unary_inline(BlockCtx *c, const X86pInsn *insn, int last_kind, int 
   }
 
   if (is_mem) {
-    emit_store_w(c->e, HOSTPTR_REG, 0, kA64X1, w);
+    emit_host_store(c, o, kA64X1, w);
   } else {
     emit_store_w(c->e, CPU_REG, reg_off_w(o->reg, w), kA64X1, w);
   }

@@ -2,6 +2,9 @@
 
 #include "block_cache.h"
 #include "decode.h"
+#if defined(__aarch64__)
+#include "emit_arm64.h"
+#endif
 #include "jit_chain.h"
 #include "jit_leaf_sites.h"
 #include "jit_storage.h"
@@ -39,6 +42,7 @@ struct X86pJitEngine {
   /* The state every run executes in (x86p_jit_engine_set_host_state), when set. */
   int run_state_set;
   uint32_t run_state;
+  int parallel; /* X86pJitTranslateEnv.parallel */
   /* Exit slots for chained transfers, or NULL where the backend does not
      chain; `chain_entry` is where a transfer enters a translation. */
   X86pJitChain *links;
@@ -607,7 +611,8 @@ static void *translate_at(X86pJitEngine *e,
                                    e->leaf_user,
                                    e->leaf_sites,
                                    cpu->x87.double_arith && !cpu->x87.op_census &&
-                                       x86p_x87_double_control_applies(cpu->x87.control)};
+                                       x86p_x87_double_control_applies(cpu->x87.control),
+                                   e->parallel};
   *st = x86p_jit_storage_translate(e->storage, e->mem, eip, &env, &blk, reason, reason_len);
   if (*st != kX86pJitOk) {
     if (e->links) {
@@ -716,6 +721,29 @@ int x86p_jit_engine_set_host_state(X86pJitEngine *e, uint32_t state, char *reaso
   /* Nothing is cached yet, so nothing was made under the creation-time state. */
   e->host_state = state;
   return 1;
+}
+
+int x86p_jit_engine_set_parallel(X86pJitEngine *e, int parallel, char *reason, unsigned reason_len) {
+  if (!e) {
+    say(reason, reason_len, "null engine");
+    return 0;
+  }
+  if (e->stats.blocks_translated != 0u) {
+    say(reason, reason_len, "parallel guest threads are declared before the first translation");
+    return 0;
+  }
+  e->parallel = parallel;
+  return 1;
+}
+
+int x86p_jit_engine_fix_misaligned(X86pJitEngine *e, const void *host_address) {
+#if defined(__aarch64__)
+  return e != NULL && x86p_jit_storage_rewrite(e->storage, host_address, x86p_a64_plain_access);
+#else
+  (void)e;
+  (void)host_address;
+  return 0;
+#endif
 }
 
 static X86pJitRunStatus

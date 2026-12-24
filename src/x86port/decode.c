@@ -31,17 +31,20 @@ static const char *upper_mnemonic(ZydisMnemonic m) {
   if ((unsigned)m > (unsigned)MNEMONIC_CACHE_MAX) {
     return "UNKNOWN";
   }
-  if (g_mnemonic[m][0] != '\0') {
+  /* The first letter goes in last, so an entry that has one is whole for every
+     thread. */
+  if (__atomic_load_n(&g_mnemonic[m][0], __ATOMIC_ACQUIRE) != '\0') {
     return g_mnemonic[m];
   }
   src = ZydisMnemonicGetString(m);
   if (!src) {
     return "UNKNOWN";
   }
-  for (i = 0; i + 1 < sizeof g_mnemonic[0] && src[i]; i++) {
+  for (i = 1; i + 1 < sizeof g_mnemonic[0] && src[i]; i++) {
     g_mnemonic[m][i] = (char)toupper((unsigned char)src[i]);
   }
   g_mnemonic[m][i] = '\0';
+  __atomic_store_n(&g_mnemonic[m][0], (char)toupper((unsigned char)src[0]), __ATOMIC_RELEASE);
   return g_mnemonic[m];
 }
 
@@ -53,14 +56,14 @@ static const char *upper_mnemonic(ZydisMnemonic m) {
  */
 
 static const char *kOpNames[] = {
-    "unsupported", "alu",    "alu-unary", "mov",    "movzx", "movsx",   "lea",      "push",    "pop",    "xchg",
-    "jmp",         "jcc",    "setcc",     "cmovcc", "call",  "ret",     "call-far", "jmp-far", "retf",   "leave",
-    "nop",         "cdq",    "cwde",      "bswap",  "mul",   "imul",    "div",      "idiv",    "pushfd", "popfd",
-    "x87",         "string", "simd",      "cld",    "std",   "bcd",     "bit",      "shld",    "shrd",   "sahf",
-    "lahf",        "stc",    "clc",       "cmc",    "salc",  "pushad",  "popad",    "enter",   "loop",   "loope",
-    "loopne",      "jecxz",  "int3",      "int1",   "int",   "into",    "iretd",    "bound",   "arpl",   "sldt",
-    "lfp",         "hlt",    "wbinvd",    "cli",    "sti",   "port-io", "cpuid",    "rdtsc",   "xadd",   "cmpxchg",
-    "cmpxchg8b",   "bsf",    "bsr"};
+    "unsupported", "alu",    "alu-unary", "mov",       "movzx", "movsx",   "lea",      "push",    "pop",    "xchg",
+    "jmp",         "jcc",    "setcc",     "cmovcc",    "call",  "ret",     "call-far", "jmp-far", "retf",   "leave",
+    "nop",         "cdq",    "cwde",      "bswap",     "mul",   "imul",    "div",      "idiv",    "pushfd", "popfd",
+    "x87",         "string", "simd",      "cld",       "std",   "bcd",     "bit",      "shld",    "shrd",   "sahf",
+    "lahf",        "stc",    "clc",       "cmc",       "salc",  "pushad",  "popad",    "enter",   "loop",   "loope",
+    "loopne",      "jecxz",  "int3",      "int1",      "int",   "into",    "iretd",    "bound",   "arpl",   "sldt",
+    "lfp",         "hlt",    "wbinvd",    "cli",       "sti",   "port-io", "cpuid",    "rdtsc",   "xadd",   "cmpxchg",
+    "cmpxchg8b",   "bsf",    "bsr",       "locked-rmw"};
 
 _Static_assert((int)(sizeof kOpNames / sizeof kOpNames[0]) == (int)kX86pInsnOpCount, "every X86pInsnOp needs a name");
 
@@ -764,7 +767,9 @@ uint32_t x86p_decode(const uint8_t *bytes, size_t len, X86pInsn *out) {
     len = X86P_MAX_INSN_LEN;
   }
 
-  if (!decoder_ready) {
+  /* Several engines may decode at once; the first few then write the same
+     decoder. */
+  if (!__atomic_load_n(&decoder_ready, __ATOMIC_ACQUIRE)) {
     /* 32-bit protected mode with a 32-bit stack: the guest is a Win32
        process, and there is no 16-bit or long-mode code in it. A decoder
        configured for the wrong mode reads the same bytes as different
@@ -773,7 +778,7 @@ uint32_t x86p_decode(const uint8_t *bytes, size_t len, X86pInsn *out) {
     if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32))) {
       return 0;
     }
-    decoder_ready = 1;
+    __atomic_store_n(&decoder_ready, 1, __ATOMIC_RELEASE);
   }
 
   if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, (const void *)bytes, len, &insn, ops))) {
@@ -786,6 +791,7 @@ uint32_t x86p_decode(const uint8_t *bytes, size_t len, X86pInsn *out) {
   memset(out, 0, sizeof *out);
   out->length = insn.length;
   out->address_width = insn.address_width;
+  out->lock = (insn.attributes & ZYDIS_ATTRIB_HAS_LOCK) != 0u;
   out->mnemonic = upper_mnemonic(insn.mnemonic);
   out->operands = insn.operand_count_visible;
   map_mnemonic(&insn, out);

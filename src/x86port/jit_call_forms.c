@@ -36,6 +36,25 @@ int x86p_jit_exchange_rmw_is_callable(const X86pInsn *insn) {
           (dst->kind == kX86pOperandReg && w != 1 && dst->reg >= 0 && dst->reg < 8 && dst->reg != src->reg));
 }
 
+uint32_t x86p_jit_locked_operation(const X86pInsn *insn) {
+  if (insn->op == (uint8_t)kX86pInsnXchg) {
+    return insn->operand[0].kind == kX86pOperandMem || insn->operand[1].kind == kX86pOperandMem ? X86P_LOCKED_XCHG : 0u;
+  }
+  if (!insn->lock || insn->operand[0].kind != kX86pOperandMem) {
+    return 0u;
+  }
+  switch (insn->op) {
+  case kX86pInsnAlu:
+    return X86P_LOCKED_ALU | insn->alu;
+  case kX86pInsnAluUnary:
+    return X86P_LOCKED_UNARY | insn->alu;
+  case kX86pInsnBit:
+    return X86P_LOCKED_BIT | insn->bit;
+  default:
+    return 0u;
+  }
+}
+
 int x86p_jit_cmpxchg8b_is_callable(const X86pInsn *insn) {
   return insn->operands == 1 && insn->operand[0].kind == kX86pOperandMem && !insn->operand[0].addr16;
 }

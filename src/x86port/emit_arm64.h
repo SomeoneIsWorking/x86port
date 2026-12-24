@@ -231,6 +231,18 @@ void x86p_a64_emit_store32_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, ui
 void x86p_a64_emit_load_at(X86pA64Emit *e, int size, X86pA64Reg dst, X86pA64Reg base, X86pA64Reg offset);
 void x86p_a64_emit_store_at(X86pA64Emit *e, int size, X86pA64Reg base, X86pA64Reg offset, X86pA64Reg src);
 
+/* The same at [x(at), #disp] under x86's memory order: a load after which every later
+   access happens, LDAPR where the host has it and LDAR elsewhere, and a store
+   before which every earlier one did, STLR. An address whose bytes cross a
+   16-byte line, or on an older host any misaligned one, raises SIGBUS. */
+void x86p_a64_emit_load_ordered(X86pA64Emit *e, int size, X86pA64Reg dst, X86pA64Reg at, int32_t disp);
+void x86p_a64_emit_store_ordered(X86pA64Emit *e, int size, X86pA64Reg at, int32_t disp, X86pA64Reg src);
+/* Whether they take `disp`: 0 always, and -256 to 255 where the host has LDAPUR and STLUR. */
+int x86p_a64_ordered_takes(int32_t disp);
+/* The plain access that does what the ordered one `word` does, or 0 when it is
+   not one: for an access too misaligned to be ordered. */
+uint32_t x86p_a64_plain_access(uint32_t word);
+
 /* add x(dst), x(base), #disp -- an ADDRESS inside the guest CPU struct, for a
    helper that takes a pointer to part of it. `disp` is folded through one or
    two ADD/MOVK-style immediate emits when it does not fit a single 12-bit

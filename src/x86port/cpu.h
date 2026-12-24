@@ -342,6 +342,15 @@ void x86p_cpu_bit_scan(X86pCpu *cpu, uint32_t reg, uint32_t source, uint32_t rev
  * one host atomic, so the guest's LOCK holds across host threads. */
 void x86p_cpu_xadd(X86pCpu *cpu, void *destination, uint32_t source, uint32_t width);
 void x86p_cpu_cmpxchg(X86pCpu *cpu, void *destination, uint32_t source, uint32_t width);
+/* A locked read-modify-write of a prevalidated 1-, 2- or 4-byte operand as one
+ * host atomic, with the flags of the plain form. The operation is one of these
+ * with its X86pAluOp, X86pAluUnOp or X86pBitOp in the low byte; `value` is the
+ * other operand, the bit index, or for XCHG the register index. */
+#define X86P_LOCKED_ALU 0x100u
+#define X86P_LOCKED_UNARY 0x200u
+#define X86P_LOCKED_BIT 0x300u
+#define X86P_LOCKED_XCHG 0x400u
+void x86p_cpu_locked(X86pCpu *cpu, void *destination, uint32_t value, uint32_t operation, uint32_t width);
 /* CMPXCHG8B on a prevalidated quadword: only ZF changes among the flags. */
 void x86p_cpu_cmpxchg8b(X86pCpu *cpu, void *destination);
 void x86p_cpu_cpuid(X86pCpu *cpu);

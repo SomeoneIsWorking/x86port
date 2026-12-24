@@ -521,3 +521,11 @@ const char *x86p_jit_storage_compaction_refusal_reason(const X86pJitStorage *sto
 int x86p_jit_storage_compaction_stopped(const X86pJitStorage *storage) {
   return storage ? storage->cannot_compact : 0;
 }
+
+/* A module is not rewritten in place. */
+int x86p_jit_storage_rewrite(X86pJitStorage *storage, const void *host, uint32_t (*plain)(uint32_t word)) {
+  (void)storage;
+  (void)host;
+  (void)plain;
+  return 0;
+}

@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /*
  * Machine code is written at a bump pointer into chunks of code memory, made
@@ -216,6 +217,27 @@ void x86p_jit_storage_invalidate(X86pJitStorage *storage, uint32_t lo, uint32_t 
   (void)storage;
   (void)lo;
   (void)hi;
+}
+
+int x86p_jit_storage_rewrite(X86pJitStorage *storage, const void *host, uint32_t (*plain)(uint32_t word)) {
+  const uintptr_t at = (uintptr_t)host;
+  size_t i;
+  for (i = 0; i < storage->chunk_count; i++) {
+    JcCodeRegion *code = &storage->chunks[i];
+    const uintptr_t start = (uintptr_t)code->exec;
+    uint32_t word;
+    if (at < start || at - start > code->size - sizeof word) {
+      continue;
+    }
+    memcpy(&word, code->exec + (at - start), sizeof word);
+    word = plain(word);
+    if (word == 0u || jc_code_begin_write(code) != kJcCodeOk) {
+      return 0;
+    }
+    memcpy(code->write + (at - start), &word, sizeof word);
+    return jc_code_publish_range(code, at - start, sizeof word) == kJcCodeOk;
+  }
+  return 0;
 }
 
 X86pJitStatus x86p_jit_storage_translate(X86pJitStorage *storage,

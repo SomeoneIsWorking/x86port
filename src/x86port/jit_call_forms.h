@@ -18,6 +18,12 @@ int x86p_jit_bit_scan_is_callable(const X86pInsn *insn);
 int x86p_jit_exchange_rmw_is_callable(const X86pInsn *insn); /* XADD, CMPXCHG */
 int x86p_jit_cmpxchg8b_is_callable(const X86pInsn *insn);
 int x86p_jit_cmovcc_is_callable(const X86pInsn *insn);
+/*
+ * What x86p_cpu_locked does for an instruction that locks its memory operand:
+ * an ALU form, NOT, NEG, INC, DEC, BTS, BTR or BTC with a LOCK prefix, or an
+ * XCHG with memory. 0 for every other: XADD and CMPXCHG are atomic as they are.
+ */
+uint32_t x86p_jit_locked_operation(const X86pInsn *insn);
 int x86p_jit_simd_is_callable(const X86pInsn *insn);
 
 /* What x86p_jit_simd_call needs of an instruction: its memory operand (or

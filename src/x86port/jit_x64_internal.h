@@ -252,6 +252,7 @@ typedef struct BlockCtx {
   /* Where a CALL through a register or memory claims its site, or NULL. Set
      only with `leaf`. */
   X86pJitLeafSites *leaf_sites;
+  int parallel; /* X86pJitTranslateEnv.parallel */
   unsigned leaf_site_count;
   unsigned chain_exits;
   unsigned chain_exits_unslotted;
@@ -648,6 +649,7 @@ void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 /* BSF and BSR: the host's own where `flags_dead`, with nothing recorded. */
 void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc, int flags_dead);
 void emit_exchange_rmw(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_locked(BlockCtx *c, const X86pInsn *insn, uint32_t operation, uint32_t pc);
 void emit_cmpxchg8b(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 
 #endif /* X86PORT_JIT_X64_INTERNAL_H */

@@ -267,6 +267,9 @@ typedef enum X86pInsnOp {
   kX86pInsnCmpxchg8b, /* operand[0] is the quadword; EDX:EAX and ECX:EBX are implicit */
   kX86pInsnBsf,
   kX86pInsnBsr,
+  /* A locked read-modify-write as a translator emits it (jit_call_forms.h);
+     the decoder never says so. */
+  kX86pInsnLockedRmw,
   kX86pInsnOpCount /* MUST stay last */
 } X86pInsnOp;
 
@@ -356,6 +359,7 @@ typedef struct X86pInsn {
      rather than recovered from the mnemonic spelling, because a check on the
      letter 'I' is a decision made from a display string. */
   uint8_t x87_mem_int;
+  uint8_t lock; /* the LOCK prefix; XCHG with memory locks without one */
   X86pOperand operand[X86P_MAX_OPERANDS];
 } X86pInsn;
 

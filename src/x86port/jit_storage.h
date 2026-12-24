@@ -105,6 +105,9 @@ size_t x86p_jit_storage_chunks(const X86pJitStorage *storage);
 
 void x86p_jit_storage_reset(X86pJitStorage *storage);
 void x86p_jit_storage_invalidate(X86pJitStorage *storage, uint32_t lo, uint32_t hi);
+/* Rewrite the instruction word at the executable address `host`: `plain` gives
+   the new word, or 0 to refuse. Returns whether it was rewritten. */
+int x86p_jit_storage_rewrite(X86pJitStorage *storage, const void *host, uint32_t (*plain)(uint32_t word));
 X86pJitStatus x86p_jit_storage_translate(X86pJitStorage *storage,
                                          const X86pMem *mem,
                                          uint32_t eip,

@@ -549,7 +549,7 @@ void emit_setcc(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip, int last_k
   if (dst->kind == kX86pOperandMem) {
     x86p_a64_emit_mov_w_w(c->e, CARRY_REG, kA64X0);
     emit_mem_prepare_w(c, dst, insn_eip, 1);
-    x86p_a64_emit_store8_reg(c->e, HOSTPTR_REG, 0, CARRY_REG);
+    emit_host_store(c, dst, CARRY_REG, 1);
     return;
   }
   x86p_a64_emit_store8_reg(c->e, CPU_REG, reg_off_w(dst->reg, 1), kA64X0);

@@ -1034,6 +1034,7 @@ static void execute(Ctx *c) {
     return;
 
   case kX86pInsnUnsupported:
+  case kX86pInsnLockedRmw: /* a translator's own */
   case kX86pInsnOpCount:
     break;
   }

@@ -62,7 +62,7 @@ Success conditions:
 - Runtime-populated caches are disposable, identity-bound user data and are not
   required by a fresh install.
 
-Contributing state items: S004, S005, S007, S008, S014, S015.
+Contributing state items: S004, S005, S007, S008, S014, S015, S017.
 
 ## G003 — The CPU model is faithful and independently testable
 

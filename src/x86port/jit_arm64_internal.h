@@ -104,6 +104,7 @@ typedef struct MemPlan {
   uint32_t lo;
   uint32_t size;
   uint32_t guard_above; /* X86pMem.guard_above */
+  uint32_t edge_guard;  /* X86pMem.edge_guard */
 } MemPlan;
 
 /* An open run of cached x87 values (jit_arm64_x87_cache.h). */
@@ -274,6 +275,7 @@ typedef struct BlockCtx {
      sees guest state inside a block (jit_flag_liveness.h). */
   int unobserved;
   int x87_double; /* X86pJitTranslateEnv.x87_double */
+  int parallel;   /* X86pJitTranslateEnv.parallel */
   X87Run x87_run;
   X86pA64ColdSimd cold_simd[MAX_INSNS];
   unsigned ncold_simd;
@@ -295,6 +297,9 @@ void emit_checked_host_pointer(BlockCtx *c, uint32_t insn_eip, int w);
    instruction after its address. X9 and the address roles are clobbered. */
 void emit_guest_load(BlockCtx *c, X86pA64Reg dst, const X86pOperand *o, uint32_t pc, int w);
 void emit_guest_store(BlockCtx *c, const X86pOperand *o, X86pA64Reg src, uint32_t pc, int w);
+/* The same of the operand `o` that HOSTPTR_REG already points at. */
+void emit_host_load(BlockCtx *c, X86pA64Reg dst, const X86pOperand *o, int w);
+void emit_host_store(BlockCtx *c, const X86pOperand *o, X86pA64Reg src, int w);
 /* `site` jumps to the block's fault stub, which reports FAULTPC_REG. */
 void note_fault(BlockCtx *c, X86pA64EmitSite site);
 
@@ -457,6 +462,7 @@ void emit_bit(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 void emit_bit_scan(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 void emit_exchange_rmw(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
 void emit_cmpxchg8b(BlockCtx *c, const X86pInsn *insn, uint32_t pc);
+void emit_locked(BlockCtx *c, const X86pInsn *insn, uint32_t operation, uint32_t pc);
 void emit_string(BlockCtx *c, const X86pInsn *insn, uint32_t insn_eip);
 void emit_stack_all(BlockCtx *c, uint8_t op, uint32_t pc);
 

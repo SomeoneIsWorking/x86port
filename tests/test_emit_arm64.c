@@ -1076,6 +1076,12 @@ static void test_register_window_forms_match_the_assembler(void) {
   ONE("strh w23, [x22, w21, uxtw]", x86p_a64_emit_store_at(&e, 2, kA64X22, kA64X21, kA64X23), 0x78354AD7u);
   ONE("ldr w0, [x22, w10, uxtw]", x86p_a64_emit_load_at(&e, 4, kA64X0, kA64X22, kA64X10), 0xB86A4AC0u);
   ONE("str w23, [x22, w21, uxtw]", x86p_a64_emit_store_at(&e, 4, kA64X22, kA64X21, kA64X23), 0xB8354AD7u);
+  ONE("ldapurb w1, [x10, #-3]", x86p_a64_emit_load_ordered(&e, 1, kA64X1, kA64X10, -3), 0x195FD141u);
+  ONE("ldapurh w1, [x10, #4]", x86p_a64_emit_load_ordered(&e, 2, kA64X1, kA64X10, 4), 0x59404141u);
+  ONE("ldapur w1, [x10, #255]", x86p_a64_emit_load_ordered(&e, 4, kA64X1, kA64X10, 255), 0x994FF141u);
+  ONE("stlur w2, [x10, #-256]", x86p_a64_emit_store_ordered(&e, 4, kA64X10, -256, kA64X2), 0x99100142u);
+  ONE("stlurb w2, [x10, #8]", x86p_a64_emit_store_ordered(&e, 1, kA64X10, 8, kA64X2), 0x19008142u);
+  ONE("stlrh w3, [x11]", x86p_a64_emit_store_ordered(&e, 2, kA64X11, 0, kA64X3), 0x489FFD63u);
   ONE("str wzr, [x22, w10, uxtw]", x86p_a64_emit_store_at(&e, 4, kA64X22, kA64X10, (X86pA64Reg)31), 0xB82A4ADFu);
   ONE("and w20, w21, #0x1", x86p_a64_emit_logic_w_imm(&e, kA64And, kA64X20, kA64X21, 0x00000001u), 0x120002B4u);
   ONE("orr w20, w21, #0xff", x86p_a64_emit_logic_w_imm(&e, kA64Orr, kA64X20, kA64X21, 0x000000FFu), 0x32001EB4u);

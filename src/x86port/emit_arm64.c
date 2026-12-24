@@ -13,6 +13,9 @@
 #include "emit_arm64_vector.h"
 
 #include <string.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 void x86p_a64_emit_init(X86pA64Emit *e, void *buf, size_t cap) {
   e->buf = (uint8_t *)buf;
@@ -372,6 +375,68 @@ void x86p_a64_emit_load_at(X86pA64Emit *e, int size, X86pA64Reg dst, X86pA64Reg 
 }
 void x86p_a64_emit_store_at(X86pA64Emit *e, int size, X86pA64Reg base, X86pA64Reg offset, X86pA64Reg src) {
   at_offset(e, 0x38204800u, size, src, base, offset);
+}
+
+/* The ordered forms, the size in bits 31:30, Rn and Rt in 9:0; the last two
+   take a signed offset in 20:12, where LDUR and STUR have it. */
+#define A64_LDAPRB 0x38BFC000u
+#define A64_LDARB 0x08DFFC00u
+#define A64_STLRB 0x089FFC00u
+#define A64_LDAPURB 0x19400000u
+#define A64_STLURB 0x19000000u
+
+static int host_has(unsigned bit) {
+#if defined(__aarch64__) && defined(__linux__)
+  return (getauxval(AT_HWCAP) >> bit) & 1u;
+#elif defined(__aarch64__) && defined(__APPLE__)
+  (void)bit;
+  return 1; /* every Apple Silicon Mac has both */
+#else
+  (void)bit;
+  return 0;
+#endif
+}
+#define HOST_LDAPR 15u  /* HWCAP_LRCPC */
+#define HOST_LDAPUR 26u /* HWCAP_ILRCPC */
+
+int x86p_a64_ordered_takes(int32_t disp) {
+  return disp == 0 || (disp >= -256 && disp <= 255 && host_has(HOST_LDAPUR));
+}
+
+static void
+ordered(X86pA64Emit *e, uint32_t word, uint32_t offset_word, int size, X86pA64Reg rt, X86pA64Reg at, int32_t disp) {
+  const uint32_t offset = disp == 0 ? 0u : ((uint32_t)disp & 0x1FFu) << 12;
+  put32(e,
+        (disp == 0 ? word : offset_word) | offset |
+            ((size == 1   ? 0u
+              : size == 2 ? 1u
+                          : 2u)
+             << 30) |
+            ((uint32_t)at << 5) | (uint32_t)rt);
+}
+void x86p_a64_emit_load_ordered(X86pA64Emit *e, int size, X86pA64Reg dst, X86pA64Reg at, int32_t disp) {
+  ordered(e, host_has(HOST_LDAPR) ? A64_LDAPRB : A64_LDARB, A64_LDAPURB, size, dst, at, disp);
+}
+void x86p_a64_emit_store_ordered(X86pA64Emit *e, int size, X86pA64Reg at, int32_t disp, X86pA64Reg src) {
+  ordered(e, A64_STLRB, A64_STLURB, size, src, at, disp);
+}
+uint32_t x86p_a64_plain_access(uint32_t word) {
+  const uint32_t form = word & 0x3FFFFC00u;
+  const uint32_t operands = word & 0xC00003FFu;
+  if (form == A64_LDAPRB || form == A64_LDARB) {
+    return 0x38400000u | operands; /* LDUR */
+  }
+  if (form == A64_STLRB) {
+    return 0x38000000u | operands; /* STUR */
+  }
+  switch (word & 0x3FE00C00u) {
+  case A64_LDAPURB:
+    return 0x38400000u | (word & 0xC01FF3FFu);
+  case A64_STLURB:
+    return 0x38000000u | (word & 0xC01FF3FFu);
+  default:
+    return 0u;
+  }
 }
 
 void x86p_a64_emit_store8_imm(X86pA64Emit *e, X86pA64Reg base, int32_t disp, uint8_t imm) {
