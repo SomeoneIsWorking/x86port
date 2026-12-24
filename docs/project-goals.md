@@ -113,31 +113,29 @@ Success conditions:
 
 Contributing state items: S006, S009–S012, S014, S015.
 
-## G005 — Translated code is nearly as fast as a static recompilation
+## G005 — The recompiler keeps getting faster
 
-A game run through the JIT costs almost what the same game would cost if its
-code had been turned into C ahead of time and optimised by a compiler, and less
-where knowledge of the game allows it.
+Translated code costs less with each round of work, on the hosts where games are
+limited by it, ARM64 phones and tablets first.
 
 Why it matters: running from the player's own binary is only worth keeping if
-the player does not pay for it in frame rate. If this cannot be reached, a
-return to static recompilation is the alternative.
+the player does not pay for it in frame rate.
 
 Success conditions:
 
-- The distance is a measured number: hot functions of real games, replayed with
-  recorded inputs, against C of the same functions built with optimisation, in
-  instructions and cycles a call on x64 and ARM64, weighted by how hot each is.
-- That weighted distance is small, and each remaining part of it has a named
-  cause.
-- Facts a compiler cannot know (reduced x87 precision, a fixed mode or pointer,
-  a call with one target, memory that never holds code) can be declared by a
-  game's port and used by the translator. Each declared fact has a mode that
-  checks it while the game runs.
+- Hot functions of real games are recorded with their inputs and replayed
+  without the game, on x64 and ARM64, counting instructions and cycles a call
+  and comparing every result with the interpreter's.
+- Work follows that replay: the largest cause of wasted instructions is fixed,
+  shown to give the same results, and the next one is taken.
+- What is known about a game counts as much as general work. A game's port can
+  declare a fact (reduced x87 precision, a fixed mode or pointer, a call with
+  one target, memory that never holds code) for the translator to use, and each
+  declared fact has a mode that checks it while the game runs.
 
 Constraints and non-goals:
 
-- Static output is the yardstick, not the ceiling, and never enters a product.
-- No fact about a title is written into `x86port` itself.
+- No fact about a title is written into `x86port` itself, and no recording,
+  which holds a game's code and data, enters the repository.
 
 Contributing state items: S018.
